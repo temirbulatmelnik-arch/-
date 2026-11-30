@@ -67,9 +67,11 @@ export function PrimaryButton({ onClick, children, className = '', disabled, ton
   );
 }
 
-export function SecondaryButton({ onClick, children, className = '', disabled }: { onClick: () => void; children: ReactNode; className?: string; disabled?: boolean }) {
+export function SecondaryButton({ onClick, children, className = '', disabled, 'aria-pressed': pressed }: {
+  onClick: () => void; children: ReactNode; className?: string; disabled?: boolean; 'aria-pressed'?: boolean;
+}) {
   return (
-    <motion.button type="button" whileTap={{ scale: 0.97 }} transition={{ duration: 0.12, ease: [0.23, 1, 0.32, 1] }} onClick={onClick} disabled={disabled}
+    <motion.button type="button" whileTap={{ scale: 0.97 }} transition={{ duration: 0.12, ease: [0.23, 1, 0.32, 1] }} onClick={onClick} disabled={disabled} aria-pressed={pressed}
       className={`flex h-12 items-center justify-center gap-2 rounded-2xl border border-line bg-surface px-4 text-[14.5px] font-medium text-ink disabled:opacity-35 ${className}`}>
       {children}
     </motion.button>
@@ -158,38 +160,40 @@ export function Sheet({ open, onClose, title, subtitle, children, footer, compac
   });
 
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div className="fixed inset-0 z-50 flex items-end justify-center" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: { duration: 0.2 } }} transition={{ duration: 0.25 }}>
-          <motion.div className="absolute inset-0 bg-[rgba(4,14,22,.5)] backdrop-blur-[4px]" style={{ opacity: fade }} onClick={onClose} />
-          <motion.div ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title} className="relative w-full max-w-md"
-            initial={{ y: '100%' }} animate={{ y: 0 }} exit={{ y: '100%', transition: { duration: 0.26, ease: [0.32, 0.72, 0, 1] } }}
-            transition={{ duration: 0.45, ease: [0.32, 0.72, 0, 1] }}>
-          <motion.div style={{ y: pull }}
-            className={`nv-glass-sheet flex flex-col rounded-t-[30px] border-t border-line ${compact ? 'max-h-[78dvh]' : 'max-h-[94dvh]'}`}>
-            {/* за шапку лист тянется вниз — как в iOS */}
-            <div {...pan} className="cursor-grab touch-none select-none active:cursor-grabbing">
-              <div className="mx-auto mt-2.5 h-[5px] w-10 rounded-full bg-line" />
-              <div className="flex items-start justify-between gap-3 px-5 pt-3 pb-3">
-                <div className="min-w-0">
-                  <h2 className="font-display text-[19px] leading-tight font-medium">{title}</h2>
-                  {subtitle && <div className="mt-0.5 text-[13px] text-muted">{subtitle}</div>}
-                </div>
-                <div className="flex shrink-0 items-center gap-2" onPointerDown={e => e.stopPropagation()}>
-                  {action}
-                  <IconButton onClick={onClose} label="Закрыть" className="size-11"><X size={17} strokeWidth={1.6} /></IconButton>
+    <div className={open ? 'contents' : 'contents pointer-events-none'} inert={!open}>
+      <AnimatePresence>
+        {open && (
+          <motion.div className="fixed inset-0 z-50 flex items-end justify-center" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: { duration: 0.2 } }} transition={{ duration: 0.25 }}>
+            <motion.div className="absolute inset-0 bg-[rgba(4,14,22,.5)] backdrop-blur-[4px]" style={{ opacity: fade }} onClick={onClose} />
+            <motion.div ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title} className="relative w-full max-w-md"
+              initial={{ y: '100%' }} animate={{ y: 0 }} exit={{ y: '100%', transition: { duration: 0.26, ease: [0.32, 0.72, 0, 1] } }}
+              transition={{ duration: 0.45, ease: [0.32, 0.72, 0, 1] }}>
+            <motion.div style={{ y: pull }}
+              className={`nv-glass-sheet flex flex-col rounded-t-[30px] border-t border-line ${compact ? 'max-h-[78dvh]' : 'max-h-[94dvh]'}`}>
+              {/* за шапку лист тянется вниз — как в iOS */}
+              <div {...pan} className="cursor-grab touch-none select-none active:cursor-grabbing">
+                <div className="mx-auto mt-2.5 h-[5px] w-10 rounded-full bg-line" />
+                <div className="flex items-start justify-between gap-3 px-5 pt-3 pb-3">
+                  <div className="min-w-0">
+                    <h2 className="font-display text-[19px] leading-tight font-medium">{title}</h2>
+                    {subtitle && <div className="mt-0.5 text-[13px] text-muted">{subtitle}</div>}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2" onPointerDown={e => e.stopPropagation()}>
+                    {action}
+                    <IconButton onClick={onClose} label="Закрыть" className="size-11"><X size={17} strokeWidth={1.6} /></IconButton>
+                  </div>
                 </div>
               </div>
-            </div>
-            {bare
-              ? <div className="flex min-h-0 flex-1 flex-col">{children}</div>
-              : <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-6">{children}</div>}
-            {footer ? <div className="pb-safe border-t border-line bg-bg px-5 pt-3"><div className="pb-3">{footer}</div></div> : !bare && <div className="pb-safe" />}
+              {bare
+                ? <div className="flex min-h-0 flex-1 flex-col">{children}</div>
+                : <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-6">{children}</div>}
+              {footer ? <div className="pb-safe border-t border-line bg-bg px-5 pt-3"><div className="pb-3">{footer}</div></div> : !bare && <div className="pb-safe" />}
+            </motion.div>
+            </motion.div>
           </motion.div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+        )}
+      </AnimatePresence>
+    </div>
   );
 }
 

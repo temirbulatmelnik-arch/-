@@ -3,7 +3,7 @@ import { EMPTY_BOOK, LIFE_ACCOUNT, RESERVE_ACCOUNT, type AccountOperation } from
 import { eventsBetween } from '../domain/calendar';
 import { coverage, coverageInput, safePrepayment } from '../domain/coverage';
 import { applyExchange, buildExchange, exchangeRevision, prepareExchange, previewExchange, type ExchangeFile } from '../domain/exchange';
-import { moscowClock, paymentPreparations, preparationDue, weeklyTopUp } from '../domain/funds';
+import { budgetWithCarry, moscowClock, paymentPreparations, preparationDue } from '../domain/funds';
 import { buildIcs, calendarTest } from '../domain/ics';
 import { ledger } from '../domain/ledger';
 import { MIGRATION_BACKUP_KEY } from './financeStorage';
@@ -44,19 +44,73 @@ describe('подготовка обязательств и движение ме
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-  it('доливает 8 740 до 10 500 и не записывает доход или расход', async () => {
+  it('переводит утверждённые 10 500 и сохраняет свободный остаток 1 760', async () => {
     const store = await open();
     const s = store.getState;
     const before = ledger(s());
     expect(before.lifeAvailable).toBe(1760);
-    expect(weeklyTopUp(10500, before.lifeAvailable!)).toBe(8740);
-    expect(s().confirmWeeklyTransfer('wk:2026-11-30', 8740)).toBe(true);
     expect(s().confirmWeeklyTransfer('wk:2026-11-30', 8740)).toBe(false);
+    expect(s().confirmWeeklyTransfer('wk:2026-11-30', 10500)).toBe(true);
+    expect(s().confirmWeeklyTransfer('wk:2026-11-30', 10500)).toBe(false);
     const after = ledger(s());
-    expect(after).toMatchObject({ card: 10500, lifeAvailable: 10500, reserve: 51260.66 });
+    expect(after).toMatchObject({ card: 12260, lifeAvailable: 12260, reserve: 49500.66 });
     expect(after.card! + after.reserve).toBeCloseTo(before.card! + before.reserve, 2);
-    expect(s().accountBook.operations).toMatchObject([{ type: 'transfer', purpose: 'weekly' }]);
+    expect(s().accountBook.operations).toMatchObject([{ type: 'transfer', purpose: 'weekly', weeklyCarry: 1760 }]);
+    expect(budgetWithCarry(s().debts, s().weeklyOverrides, s().accountBook.operations)[0].amount).toBe(12260);
+    expect(buildExchange(s(), day).status?.week).toMatchObject({ limit: 12260, spent: 0 });
     expect(s().expenses).toEqual([]);
+  });
+
+  it('проводит прямое погашение из резерва с подтверждённым порядком относительно банковской точки', async () => {
+    const debt = { id: 'credit-pay', name: 'Учебная кредитка', short: 'Карта', kind: 'card', balance: 10000, startBalance: 10000,
+      rate: 0, dueDay: 1, rule: { type: 'fixed', amount: 500 }, frozen: true, order: 1, closed: false };
+    const payment = { ...split, debtId: debt.id, amount: 500 };
+    const store = await open({ debts: [debt], oneOff: [payment],
+      reserveLog: [{ ...base.reserveLog[0], at: undefined }] });
+    const s = store.getState;
+    const input = { id: 'direct', event: payment, action: 'pay', amount: 600.04, date: day, account: RESERVE_ACCOUNT } as const;
+    const before = ledger(s());
+    expect(s().recordObligation(input)).toBe(false);
+    expect(s().recordObligation({ ...input, afterSnapshot: true })).toBe(true);
+    expect(s().recordObligation({ ...input, id: 'from-calendar', afterSnapshot: true })).toBe(false);
+    const after = ledger(s());
+    expect(after).toMatchObject({ card: before.card, lifeAvailable: before.lifeAvailable, reserve: 59400.62 });
+    expect(after.totalCash).toBe(61160.62);
+    expect(after.reconciliation.some(issue => issue.kind === 'snapshot_order')).toBe(false);
+    expect(after.debtBalances[debt.id]).toMatchObject({ estimated: 10000, unknownPrincipal: 600.04 });
+    expect(s().marks[payment.key]).toMatchObject({ paidFrom: 'reserve', amount: 600.04 });
+    expect(s().voidOperation(input.id)).toBe(true);
+    expect(ledger(s()).totalCash).toBe(before.totalCash);
+    expect(s().accountBook.operationChanges?.some(change => change.after?.status === 'voided')).toBe(true);
+  });
+
+  it('проводит подготовку, довзнос, частичную оплату ниже плана, окончательное списание и возврат', async () => {
+    const store = await open();
+    const s = store.getState;
+    const action = (id: string, operation: 'prepare' | 'pay' | 'return', amount: number, partial = false) =>
+      s().recordObligation({ id, action: operation, event: split, amount, date: day, account: LIFE_ACCOUNT, afterSnapshot: true, partial });
+    const before = ledger(s());
+    expect(action('prep', 'prepare', 25184)).toBe(true);
+    expect(action('repeat', 'prepare', 25184)).toBe(false);
+    expect(action('bad-pay', 'pay', 26000)).toBe(false);
+    expect(action('difference', 'prepare', 26000)).toBe(true);
+    expect(s().accountBook.operations.at(-1)?.amount).toBe(816);
+    expect(ledger(s())).toMatchObject({ totalCash: before.totalCash, heldOnCard: 26000, lifeAvailable: 1760 });
+    expect(action('part', 'pay', 10000, true)).toBe(true);
+    expect(action('part', 'pay', 10000, true)).toBe(false);
+    expect(eventsBetween(s(), next, next)[0]).toMatchObject({ amount: 15184, originalAmount: 25184 });
+    expect(s().marks[split.key]).toBeUndefined();
+    expect(action('done', 'pay', 15000)).toBe(true);
+    expect(action('same-from-other-screen', 'pay', 15000)).toBe(false);
+    expect(action('back', 'return', 1000)).toBe(true);
+    expect(ledger(s())).toMatchObject({ reserve: 35000.66, card: 1760, lifeAvailable: 1760, heldOnCard: 0 });
+    expect(s().marks[split.key]).toMatchObject({ done: true, amount: 25000 });
+    expect(buildExchange(s(), day).calendar?.find(row => row.key === split.key)).toMatchObject({ amount: 25184, paid: 25000 });
+    const saved = s().exportData();
+    expect(s().importData(JSON.parse(saved))).toBe(true);
+    expect(ledger(s())).toMatchObject({ reserve: 35000.66, lifeAvailable: 1760, heldOnCard: 0 });
+    expect(s().voidOperation('done')).toBe(true);
+    expect(eventsBetween(s(), next, next)[0].amount).toBe(15184);
   });
 
   it('удерживает частичное пополнение, пересчитывает довзнос и списывает деньги только с карты', async () => {

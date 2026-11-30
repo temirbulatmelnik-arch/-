@@ -18,7 +18,7 @@ import { rubles, weeklyExpenseCents } from '../domain/accounts';
 import { eventsBetween } from '../domain/calendar';
 import { positionBeforeIncome } from '../domain/coverage';
 import { addDays, dayMonth, ddmm, fromKey, plural, weekdayFull, weekRange } from '../domain/dates';
-import { DEFAULT_PREPARATION_TIME, paymentPreparations, preparationDue, weeklyTopUp } from '../domain/funds';
+import { DEFAULT_PREPARATION_TIME, paymentPreparations } from '../domain/funds';
 import { rub } from '../domain/money';
 import { quickSpends, yesterdaySet, type QuickSpend } from '../domain/quick';
 import { DEFAULT_SPEND_SOURCE, spendEffect } from '../domain/sources';
@@ -26,7 +26,7 @@ import { CATEGORY } from '../domain/plan';
 import { availableToday, dayBudget, weekSummary } from '../domain/summary';
 import { weekReport, weekToClose } from '../domain/weekly';
 import { useStore } from '../store/store';
-import { toast, useBudgetExpenses, useCal, useMoscowClock, useToday, useUi, withUndo } from '../store/ui';
+import { toast, useBudgetExpenses, useBudgetOverrides, useCal, useMoscowClock, useToday, useUi, withUndo } from '../store/ui';
 import { checkInbox, checkPlan } from './Sync';
 import { useLedger } from './Checkup';
 import { reserveAnchor } from '../domain/ledger';
@@ -34,10 +34,11 @@ import { reserveAnchor } from '../domain/ledger';
 export function Week() {
   const now = useToday();
   const cal = useCal();
-  const [debts, marks, overrides, closures, bridge, checkups] = useStore(useShallow(s => [
-    s.debts, s.marks, s.weeklyOverrides, s.closures, s.bridge, s.checkups,
+  const [debts, marks, closures, bridge, checkups] = useStore(useShallow(s => [
+    s.debts, s.marks, s.closures, s.bridge, s.checkups,
   ] as const));
   const expenses = useBudgetExpenses();
+  const overrides = useBudgetOverrides();
   // только нужное из состояния интерфейса: иначе весь экран перерисовывался бы при каждом переключении вкладки и листе
   const ui = { set: useUi(s => s.set), setTab: useUi(s => s.setTab) };
   const todayIdx = (fromKey(now).getDay() + 6) % 7;
@@ -121,7 +122,8 @@ export function Week() {
   const planned = useMemo(() => eventsBetween(cal, addDays(clock.date, -14), addDays(clock.date, 45)), [cal, clock.date]);
   const groups = paymentPreparations(planned, marks, led.heldForPayments, led.reserve);
   const steps: Step[] = [];
-  const nextBill = groups.find(group => group.date >= clock.date);
+  const nextPayment = groups.filter(group => group.date >= clock.date).flatMap(group => group.events)[0];
+  const nextBill = nextPayment ? paymentPreparations([nextPayment], marks, led.heldForPayments, led.reserve)[0] : undefined;
   const incomeToSweep = Object.entries(led.pendingSweepToReserve).find(([, value]) => value > 0);
   if (incomeToSweep) {
     const [accountId, amount] = incomeToSweep;
@@ -130,7 +132,7 @@ export function Week() {
       primary: { label: 'Открыть перевод', run: () => ui.set({ transfer: { kind: 'sweep', accountId, amount } }) } });
   }
   if (closing && clock.date === addDays(closeMonday, 6) && clock.time >= preparationTime && !marks[`wk:${addDays(closeMonday, 7)}`]?.done) {
-    const topUp = led.lifeAvailable == null ? null : weeklyTopUp(closing.nextLimit, led.lifeAvailable);
+    const topUp = led.lifeAvailable == null ? null : (bridge?.closed ? undefined : bridge?.weeks.find(w => w.monday === addDays(closeMonday, 7))?.fromReserve) ?? closing.nextLimit;
     steps.push({ id: `weekly:${closeMonday}`, tone: 'rsv', kicker: `${ddmm(addDays(closeMonday, 6))} · Воскресенье вечером`,
       title: 'Пополнить новую неделю', amount: topUp != null ? <Money value={topUp} kopecks /> : undefined,
       text: topUp == null ? 'Сверьте остаток на основной карте.' : <>Из резерва на основную карту. Лимит <Money value={closing.nextLimit} />.
@@ -227,8 +229,7 @@ export function Week() {
           onCard={() => ui.set({ card: true })}
           onReserve={() => ui.set({ reserve: true })}
           onPayment={() => {
-            if (nextBill?.toFund && preparationDue(nextBill, clock, preparationTime)) ui.set({ transfer: { kind: 'payment', plan: nextBill } });
-            else if (nextBill?.events.length === 1) ui.set({ event: nextBill.events[0] });
+            if (nextPayment) ui.set({ event: nextPayment });
             else ui.set({ paymentQueue: true });
           }}
           onForecast={() => { ui.setTab('payments'); ui.set({ payView: 'cover' }); }}>

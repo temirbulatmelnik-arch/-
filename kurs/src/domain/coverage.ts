@@ -324,7 +324,7 @@ function runAccounts(input: CoverageInput, from: string, to: string, scenario: S
     for (const e of day.filter(x => x.kind !== 'income')) {
       if (e.kind === 'weekly') {
         const target = cents(weeklyLimit(input.debts, addDays(date, 1), input.cal.weeklyOverrides));
-        const existing = Math.min(target, Math.max(0, weeklyCash === undefined ? balanceOn(LIFE_ACCOUNT) ?? 0 : weeklyCash ?? 0));
+        const existing = singleCard ? 0 : Math.min(target, Math.max(0, weeklyCash === undefined ? balanceOn(LIFE_ACCOUNT) ?? 0 : weeklyCash ?? 0));
         if (weeklyCash != null) weeklyCash -= existing;
         const topUp = target - existing;
         if (topUp > 0) requireMoney(RESERVE_ACCOUNT, topUp, date, e.title);

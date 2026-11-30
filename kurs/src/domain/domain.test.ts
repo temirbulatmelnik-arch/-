@@ -892,11 +892,11 @@ describe('учёт по счетам для воскресной сверки', 
     expect(ledger({ ...base, debts: [d], now: '2026-11-11' }).cards[0]).toMatchObject({ expected: 101_000, accrued: 1000 });
   });
 
-  it('перевод: без моста — лимит минус остаток недели, поступления с карты — в резерв', () => {
+  it('перевод: без моста — полное пополнение, поступления с карты — в резерв', () => {
     const p = checkupPlan({ expenses: [], debts: [], overrides: [{ from: '2026-11-02', to: '2026-11-08', amount: 8000 }], bridge: null, marks: {}, monday: '2026-10-26', leftover: 1500, incomeOnCard: 50_000 });
-    expect(p.topUp).toBe(6500);
+    expect(p.topUp).toBe(8000);
     expect(p.toReserve).toBe(50_000);
-    expect(p.net).toBe(6500 - 50_000);
+    expect(p.net).toBe(8000 - 50_000);
   });
 
   it('пополнение уже отмечено — повторно не предлагается', () => {

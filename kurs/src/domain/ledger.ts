@@ -31,6 +31,7 @@ export interface Checkup {
   /** остатки после перевода — точка отсчёта следующей сверки */
   after: { card: number; reserve: number };
   operationIds?: string[];
+  excludedIds?: string[];
   unmatchedOnCard?: number;
   creditCard?: string;
   /** остальные кредитки, кроме кредитки моста: долг по учёту и в банке; после сверки остаток долга берётся из банка */
@@ -90,7 +91,8 @@ export function cardFunds(balance: number | null, reserved: number, awaitingTran
 export interface Ledger {
   /** ожидаемый остаток карты; null — нет точки отсчёта */
   card: number | null;
-  cardFrom: { at: string; date: string } | null;
+  cardFrom: CashPoint | null;
+  reserveFrom: CashPoint | null;
   cardFunds: CardFunds;
   /** ожидаемый резерв: резерв приложения минус то, что оплачено из него после последнего остатка из банка */
   reserve: number;
@@ -131,18 +133,19 @@ export function fundingBalanceKnown(led: Pick<Ledger, 'card' | 'reserveVerified'
 
 const endOfDay = (date: string) => `${date}T23:59:59.999+03:00`;
 
-type CardRef = JournalAnchor & { at: string; dateOnly?: boolean; unmatchedOnCard?: number };
+type CashPoint = { at: string; date: string; dateOnly?: boolean; checkupId?: string; moveId?: string; excludedIds?: string[] };
+type CardRef = JournalAnchor & CashPoint & { unmatchedOnCard?: number };
 
 const fromBalance = (b: CardBalance): CardRef => ({ ...b, at: b.at ?? endOfDay(b.date), dateOnly: !b.at, includedIds: b.operationIds });
-const fromCheckup = (c: Checkup): CardRef => ({ at: c.at, date: c.date, amount: c.after.card, includedIds: c.operationIds, unmatchedOnCard: c.unmatchedOnCard });
+const fromCheckup = (c: Checkup): CardRef => ({ at: c.at, date: c.date, amount: c.after.card, includedIds: c.operationIds, checkupId: c.id, excludedIds: c.excludedIds, unmatchedOnCard: c.unmatchedOnCard });
 const time = (at: string) => Date.parse(at);
 
 /** резерв, введённый из банка целиком (сверка, чат, премия), а не сдвинутый на сумму */
 export const isAbsolute = (m: ReserveMove) => m.abs ?? /^Сверка/.test(m.note);
 
 /** последний момент, когда резерв пришёл из банка целиком */
-export function reserveAnchor(log: ReserveMove[]): { at: string; date: string; operationIds?: string[]; kind?: 'available' | 'posted' } | null {
-  for (let i = log.length - 1; i >= 0; i--) if (isAbsolute(log[i])) return { at: log[i].at ?? endOfDay(log[i].date), date: log[i].date, operationIds: log[i].operationIds, ...(log[i].kind ? { kind: log[i].kind } : {}) };
+export function reserveAnchor(log: ReserveMove[]): (CashPoint & { operationIds?: string[]; kind?: 'available' | 'posted' }) | null {
+  for (let i = log.length - 1; i >= 0; i--) if (isAbsolute(log[i])) return { at: log[i].at ?? endOfDay(log[i].date), date: log[i].date, dateOnly: !log[i].at, moveId: log[i].id, excludedIds: log[i].excludedIds, operationIds: log[i].operationIds, ...(log[i].kind ? { kind: log[i].kind } : {}) };
   return null;
 }
 
@@ -155,9 +158,9 @@ export function canVoidOperation(s: LedgerInput, op: AccountOperation, now: stri
     const points = account === LIFE_ACCOUNT ? [s.cardBalance, last]
       : account === RESERVE_ACCOUNT ? [reserveAnchor(s.reserveLog), last]
         : [];
-    const refs = points.map(ref => ref && { amount: 0, date: ref.date, at: ref.at, includedIds: ref.operationIds });
+    const refs = points.map(ref => ref && { amount: 0, date: ref.date, at: 'dateOnly' in ref && ref.dateOnly ? undefined : ref.at, includedIds: ref.operationIds, excludedIds: ref.excludedIds });
     const anchor = s.accountBook?.accounts.find(item => item.id === account)?.balance;
-    return [...refs, anchor].some(ref => ref && !recordedAfter(op, ref));
+    return [...refs, anchor].some(ref => ref && !journalEntryAfter(op, ref));
   })) return false;
   if (op.type === 'debt_payment' && (op.debtBooked || s.debts.some(d => d.id === op.debtId && d.bankBalance &&
       !recordedAfter(op, d.bankBalance)))) return false;
@@ -239,9 +242,9 @@ export function ledger(s: LedgerInput): Ledger {
   const lifeAvailable = partitions.freeMinor == null ? null : rubles(partitions.freeMinor);
   const allocationShortfall = rubles(partitions.allocationShortfallMinor);
 
-  const point = [reserveAnchor(s.reserveLog.filter(row => row.date <= now)), last].filter(Boolean)
+  const point = [reserveAnchor(s.reserveLog.filter(row => row.date <= now)), last && { ...last, checkupId: last.id }].filter(Boolean)
     .sort((a, b) => time(b!.at) - time(a!.at))[0] ?? null;
-  const reserveRef = point && { amount: s.reserve, date: point.date, at: point.at, includedIds: point.operationIds, kind: 'kind' in point ? point.kind : undefined, legacyManualOnly: true };
+  const reserveRef = point && { amount: s.reserve, date: point.date, at: 'dateOnly' in point && point.dateOnly ? undefined : point.at, includedIds: point.operationIds, excludedIds: point.excludedIds, kind: 'kind' in point ? point.kind : undefined, legacyManualOnly: true };
   const reserveProjection = journalAccount(entries, RESERVE_ACCOUNT, reserveRef, now);
   const reserve = reserveProjection.expected + (point ? 0 : s.reserve);
   const cashAccounts = book.accounts.map(account => {
@@ -268,7 +271,7 @@ export function ledger(s: LedgerInput): Ledger {
     cardFunds: partitions, cashAccounts, reserveVerified: !!point, debtBalances, reconciliation,
     cardPosted: ref ? cardProjection.posted : null, reservePosted: point ? reserveProjection.posted : null,
     unclassifiedCredit: s.expenses.filter(e => e.source === 'credit' && !s.debts.some(d => d.kind === 'card' && d.id === e.creditCard)),
-    card, cardFrom: ref ? { at: ref.at, date: ref.date } : null, reserve: kopecks(reserve), credit, creditCard, cards,
+    card, cardFrom: ref, reserveFrom: point, reserve: kopecks(reserve), credit, creditCard, cards,
     incomeOnCard, heldOnCard, lifeAvailable, pendingSweepToReserve, unassignedOnCard, unmatchedOnCard, allocationShortfall,
     heldForPayments: funding.held, creditInterest: creditCard ? accruedOnCard(creditCard, now) : 0,
   };
@@ -327,10 +330,10 @@ export function checkupPlan(o: {
   const nextLimit = weeklyLimit(o.debts, nextMonday, o.overrides);
   const bw = bridgeWeek(o.bridge, nextMonday);
   const leftover = Math.max(0, Math.round(o.leftover * 100) / 100);
-  const plain = bw ? bw.fromReserve : Math.max(0, nextLimit - leftover);
+  const plain = bw ? bw.fromReserve : nextLimit;
   const mark = o.marks[`wk:${nextMonday}`];
   const toppedBefore = mark?.done ? mark.amount ?? 0 : 0;
-  const topUp = toppedBefore ? 0 : Math.round(plain);
+  const topUp = toppedBefore ? 0 : kopecks(plain);
   const credit = bw ? Math.max(0, bw.fromCredit - leftover) : 0;
   const toReserve = Math.round(o.incomeOnCard);
   return { leftover, nextLimit, topUp, credit, toppedBefore, toReserve, net: topUp - toReserve };

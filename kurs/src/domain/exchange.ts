@@ -13,9 +13,9 @@ import { compare2027Coverage, compareCoverage, coverage, coverageInput, discreti
 import { PROTOCOL_VERSION } from './sync';
 import { eventsBetween, incomeStatus, paidOn, type CalendarInput, type IncomeStatus } from './calendar';
 import { categorize } from './categorize';
-import { DEFAULT_PREPARATION_TIME, partialPayments, paymentPreparations, preparationInstant, weeklyTopUp } from './funds';
+import { DEFAULT_PREPARATION_TIME, partialPayments, paymentPreparations, preparationInstant, budgetWithCarry } from './funds';
 import { addDays, daysBetween, ddmm, plural, weekStart } from './dates';
-import { CATEGORIES, CATEGORY, currentPhase, DEFAULT_PLAN, reserveNeed, weeklyLimit, withPlan, type BonusRule, type PlanConfig } from './plan';
+import { CATEGORIES, CATEGORY, currentPhase, DEFAULT_PLAN, reserveNeed, withPlan, type BonusRule, type PlanConfig } from './plan';
 import { availableToday, dayBudget, weekSummary } from './summary';
 import type {
   CalEvent, CalendarOverride, CardBalance, CategoryId, ChecklistItem, Debt, DebtKind, DebtSnapshot, EventMark, Expense, FixedItem, IncomeTemplate, PaymentRule, Phase, ReserveMove, Source,
@@ -183,7 +183,7 @@ export function exchangeRevision(s: ExchangeState): string {
  *  cardLeft — остаток карты по учёту (а не лимит минус траты): у текущей недели — ledger.card, у прошедших — на вечер
  *  воскресенья до пополнения, по сверке этой недели (actual.card), если она была */
 function weekFields(s: ExchangeState, expenses: Expense[], monday: string, cardLeft: number | null) {
-  const m = weekMoney(expenses, s.debts, s.weeklyOverrides, s.bridge, monday);
+  const m = weekMoney(expenses, s.debts, budgetWithCarry(s.debts, s.weeklyOverrides, s.accountBook?.operations), s.bridge, monday);
   return {
     limit: kopecks(m.limit), spent: kopecks(m.spent), left: kopecks(m.left), spentLife: kopecks(m.spentLife), spentCredit: kopecks(m.spentCredit), spentReserve: kopecks(m.spentReserve),
     cardLeft: cardLeft == null ? null : kopecks(cardLeft), creditLeft: kopecks(m.creditLeft),
@@ -209,13 +209,14 @@ export function buildExchange(s: ExchangeState, now: string, opts: { short?: boo
 function buildSnapshot(s: ExchangeState, now: string, short: boolean): ExchangeFile {
   const plan = s.plan ?? DEFAULT_PLAN;
   const expenses = budgetExpenses(s.expenses, s.accountBook ?? EMPTY_BOOK);
-  const week = weekSummary(expenses, s.debts, s.weeklyOverrides, now);
+  const spendingLimits = budgetWithCarry(s.debts, s.weeklyOverrides, s.accountBook?.operations);
+  const week = weekSummary(expenses, s.debts, spendingLimits, now);
   const phase = currentPhase(s.debts, now);
   const need = reserveNeed(now, s.debts);
   const from = short ? addDays(now, -14) : s.expenses.reduce((first, e) => e.date < first ? e.date : first, now);
   const ledIn: LedgerInput = { ...s, accountBook: s.accountBook, checkups: s.checkups ?? [], cardBalance: s.cardBalance, reserve: s.reserve, reserveLog: s.reserveLog ?? [], marks: s.marks, expenses: s.expenses, oneOff: s.oneOff, debts: s.debts, bridge: s.bridge ?? null, now };
   const led = ledger(ledIn);
-  const day = dayBudget(expenses, s.debts, s.weeklyOverrides, now);
+  const day = dayBudget(expenses, s.debts, spendingLimits, now);
   // тот же вход прогноза, что у календаря и «Хватит ли» в приложении: остаток дня в календаре = status.coverage
   const input = coverageInput(s, led);
   const revision = exchangeRevision(s);
@@ -241,7 +242,7 @@ function buildSnapshot(s: ExchangeState, now: string, short: boolean): ExchangeF
     : eventsBetween(s, addDays(now, -45), throughYear > addDays(now, 400) ? throughYear : addDays(now, 400));
   const nextWeek = recent.find(e => e.kind === 'weekly' && e.date >= now && !s.marks[e.key]?.done);
   const nextTopUp = nextWeek && led.lifeAvailable != null
-    ? weeklyTopUp(weeklyLimit(s.debts, nextWeek.key.slice(3), s.weeklyOverrides), led.lifeAvailable) : null;
+    ? nextWeek.amount : null;
   const preparations = paymentPreparations(recent.filter(e => e.date >= now), s.marks, led.heldForPayments, led.reserve);
   const proposedTransfers = [
     ...Object.entries(led.pendingSweepToReserve).filter(([, amount]) => amount > 0).map(([accountId, amount]) => ({
@@ -2002,7 +2003,7 @@ export function exchangeDigest(f: ExchangeFile, s: ExchangeState, now: string, p
       const model = coverageInput({ ...state, accountBook }, ledger({ ...state, accountBook, checkups: state.checkups ?? [], reserveLog: state.reserveLog ?? [], bridge: state.bridge ?? null, now }));
       const cov = coverage(model, now, 'cautious', to);
       const expenses = budgetExpenses(state.expenses, accountBook);
-      const week = weekSummary(expenses, state.debts, state.weeklyOverrides, now);
+      const week = weekSummary(expenses, state.debts, budgetWithCarry(state.debts, state.weeklyOverrides, state.accountBook?.operations), now);
       return { minimum: Math.min(cov.start, cov.min?.balance ?? cov.start), routes: cov.paymentFunding?.filter(p => p.accountId).length ?? 0,
         limit: week.limit, left: week.left };
     });

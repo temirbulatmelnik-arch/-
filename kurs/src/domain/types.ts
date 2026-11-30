@@ -148,6 +148,7 @@ export interface ReserveMove {
   abs?: boolean;
   kind?: 'available' | 'posted';
   operationIds?: string[];
+  excludedIds?: string[];
   /** перевод между картой и резервом: на сколько изменилась карта (− с карты в резерв) */
   card?: number;
   /** перевод на карту под платежи: ключи событий календаря. Пока платёж не отмечен, эти деньги лежат на карте

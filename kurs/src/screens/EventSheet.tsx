@@ -6,12 +6,13 @@ import { AmountInput, Money, PrimaryButton, Row, SecondaryButton, Sheet } from '
 import { GROUP_LABEL, whenText } from '../components/rows';
 import { actionableEvent, cashIncomeEvent, eventGroup, incomeStatus, INCOME_STATUS_LABEL } from '../domain/calendar';
 import { addDays, dayMonth, ddmmyyyy, relDays, weekdayFull } from '../domain/dates';
-import { DEFAULT_PREPARATION_TIME, moscowClock, paymentPreparations, weeklyTopUp } from '../domain/funds';
+import { DEFAULT_PREPARATION_TIME, moscowClock, paymentPreparations } from '../domain/funds';
 import { ledger } from '../domain/ledger';
 import { payrollReceiptParts } from '../domain/payrollReceipts';
 import { parseAmount, rub } from '../domain/money';
 import type { CalEvent } from '../domain/types';
 import { useLedger } from './Checkup';
+import { ObligationForm } from './ObligationForm';
 import { uid, useStore } from '../store/store';
 import { toast, useToday, useUi } from '../store/ui';
 
@@ -23,7 +24,7 @@ export function EventSheet() {
   const set = useUi(s => s.set);
   return (
     <Sheet open={!!e} onClose={() => set({ event: null })} title={e?.title ?? ''} subtitle={e ? GROUP_LABEL[eventGroup(e)] : undefined}>
-      {e && <Body key={e.key} e={e} />}
+      {e && (e.kind === 'payment' && !e.projection ? <ObligationForm key={e.key} event={e} /> : <Body key={e.key} e={e} />)}
     </Sheet>
   );
 }
@@ -50,12 +51,12 @@ function Body({ e }: { e: CalEvent }) {
   const locked = e.economicType === 'loan_disbursement' || (pay?.documented && !bankVerified && !mark?.done) ||
     e.projection === 'conditional' || e.projection === 'internal_transfer';
 
-  // пополнение по воскресеньям: до лимита следующей недели минус остаток уходящей
+  // воскресное пополнение на утверждённую сумму
   const monday = e.kind === 'weekly' ? addDays(e.date, -6) : '';
   const [amount, setAmount] = useState(() => {
     if (mark?.amount == null && e.kind === 'weekly') {
       const led = ledger(useStore.getState());
-      return led.lifeAvailable == null ? '' : String(weeklyTopUp(e.amount, led.lifeAvailable));
+      return led.lifeAvailable == null ? '' : String(e.amount);
     }
     return String(Math.round((mark?.amount ?? e.amount) * 100) / 100);
   });
@@ -69,6 +70,8 @@ function Body({ e }: { e: CalEvent }) {
   const prep = paymentPreparations([{ ...e, accountId: assigned, prepareOn: addDays(e.date, -1) }], mark ? { [e.key]: mark } : {}, led.heldForPayments, led.reserve)[0];
   const from = account === LIFE_ACCOUNT ? 'card' : 'reserve';
   const [paidDate, setPaidDate] = useState(() => pay?.documented && pay.actualPayDate ? pay.actualPayDate : moscowClock().date);
+  const [afterSnapshot, setAfterSnapshot] = useState(false);
+  const weeklyOrder = e.kind === 'weekly' && [led.cardFrom, led.reserveFrom].some(point => point?.date === paidDate && point.dateOnly);
   const [principal, setPrincipal] = useState('');
   const [interest, setInterest] = useState('');
   const [fee, setFee] = useState('');
@@ -83,7 +86,7 @@ function Body({ e }: { e: CalEvent }) {
 
   const done = () => {
     if (e.kind === 'weekly') {
-      if (useStore.getState().confirmWeeklyTransfer(e.key, value, paidDate)) { toast('Пополнение записано'); close(); }
+      if (useStore.getState().confirmWeeklyTransfer(e.key, value, paidDate, afterSnapshot)) { toast('Пополнение записано'); close(); }
       else toast('Пополнение уже отмечено или остатки требуют сверки');
       return;
     }
@@ -235,6 +238,9 @@ function Body({ e }: { e: CalEvent }) {
           </div>
           {e.kind !== 'weekly' && <label className="block text-[13px]">
             Фактическая дата<input className="field mt-1" type="date" value={paidDate} max={moscowDate} onChange={x => setPaidDate(x.target.value)} />
+          </label>}
+          {weeklyOrder && <label className="flex gap-2 text-sm">
+            <input type="checkbox" checked={afterSnapshot} onChange={x => setAfterSnapshot(x.target.checked)} /> Перевод прошёл после сверки
           </label>}
           {e.kind === 'payment' && (
             <div>

@@ -13,7 +13,7 @@ import { eventsBetween } from '../domain/calendar';
 import { addDays, dayMonth } from '../domain/dates';
 import { availableToday, dayBudget, weekSummary } from '../domain/summary';
 import { useStore } from '../store/store';
-import { useBudgetExpenses, useCal, useToday, useUi } from '../store/ui';
+import { useBudgetExpenses, useBudgetOverrides, useCal, useToday, useUi } from '../store/ui';
 import { haptic } from './haptics';
 import { Roll, usePan } from './motion';
 import { runQuick } from './TabBar';
@@ -38,7 +38,8 @@ export function Island({ show }: { show: boolean }) {
   const expenses = useBudgetExpenses();
   const { lifeAvailable } = useLedger();
   const liquidityCap = useDailyLiquidityCap();
-  const [debts, overrides, marks] = useStore(useShallow(s => [s.debts, s.weeklyOverrides, s.marks] as const));
+  const [debts, marks] = useStore(useShallow(s => [s.debts, s.marks] as const));
+  const overrides = useBudgetOverrides();
   const set = useUi(s => s.set);
   const [open, setOpen] = useState(false);
   const b = useMemo(() => dayBudget(expenses, debts, overrides, now), [expenses, debts, overrides, now]);

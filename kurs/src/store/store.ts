@@ -12,6 +12,7 @@ import { accountOptions, appendOperations, cents, kopecks, bookOperationAllowed,
 import { DEFAULT_MODEL } from '../domain/models';
 import { DEFAULT_PREPARATION_TIME, moscowClock, paymentBudget, paymentShares, partialPayments, weeklyTopUp, type FundingMode } from '../domain/funds';
 import { coverageInput, safePrepayment } from '../domain/coverage';
+import { bridgeWeek } from '../domain/bridge';
 import { annuity, cashIncomeEvent, eventsBetween } from '../domain/calendar';
 import { addDays, monthKey, monthsBetween, toKey, today, weekStart } from '../domain/dates';
 import { setPlanSource, totalDebt, weeklyLimit, type PlanConfig } from '../domain/plan';
@@ -82,6 +83,12 @@ interface Data {
   settings: Settings;
 }
 
+type ObligationAction = {
+  id: string; event: CalEvent; action: 'prepare' | 'pay' | 'return'; amount: number; date: string;
+  account: 'life' | 'reserve'; afterSnapshot?: boolean; partial?: boolean;
+  principal?: number; interest?: number; fee?: number;
+};
+
 interface Actions {
   loadSeed: (seed: PlanSeed, code?: string) => void;
   /** новая редакция плана: стратегия меняется, данные остаются */
@@ -92,11 +99,12 @@ interface Actions {
   applySync: (patch: Partial<Data>, summary?: string) => void;
   saveCashAccount: (id: string, name: string, amount?: number) => void;
   fundPayment: (id: string, mode: FundingMode, keys: string[], eventDate: string, target: string, amount: number, date: string) => boolean;
+  recordObligation: (action: ObligationAction) => boolean;
   keepIncomeForWeek: (id: string, amount: number, date: string) => boolean;
   voidOperation: (id: string) => boolean;
   sweepIncome: (id: string, accountId: string, amount: number, date: string) => boolean;
   returnEarmark: (id: string, accountId: string, key: string, amount: number, date: string) => boolean;
-  confirmWeeklyTransfer: (key: string, amount: number, date?: string) => boolean;
+  confirmWeeklyTransfer: (key: string, amount: number, date?: string, afterSnapshot?: boolean) => boolean;
   savePayoffTerms: (id: string, terms: PayoffTerms) => boolean;
   saveOperation: (op: AccountOperation) => boolean;
   linkPayrollReceipt: (id: string, keys: string[]) => boolean;
@@ -169,6 +177,20 @@ const confirmation = (date: string) => ({
   date, createdAt: nowIso(), at: date === moscowClock().date ? nowIso() : undefined,
   origin: 'manual' as const, status: 'confirmed' as const, fundingSource: 'own' as const,
 });
+
+function afterCashPoints(s: Data, points: (ReturnType<typeof ledger>['cardFrom'])[], id: string, date: string): Partial<Data> {
+  const confirmed = points.filter(point => point?.date === date);
+  const excluded = (ids?: string[]) => [...ids ?? [], id];
+  const update: Partial<Data> = {};
+  if (confirmed.some(point => point && !point.checkupId && !point.moveId) && s.cardBalance) {
+    update.cardBalance = { ...s.cardBalance, excludedIds: excluded(s.cardBalance.excludedIds) };
+  }
+  if (confirmed.some(point => point?.checkupId)) update.checkups = s.checkups.map(row =>
+    confirmed.some(point => point?.checkupId === row.id) ? { ...row, excludedIds: excluded(row.excludedIds) } : row);
+  if (confirmed.some(point => point?.moveId)) update.reserveLog = s.reserveLog.map(row =>
+    confirmed.some(point => point?.moveId === row.id) ? { ...row, excludedIds: excluded(row.excludedIds) } : row);
+  return update;
+}
 
 /** Persist deterministic links while older backups can still reconstruct the same entries. */
 function withExpenses(book: AccountBook, expenses: Expense[]): AccountBook {
@@ -344,6 +366,61 @@ export const useStore = create<State>()(
         const account: CashAccount = { id, name: name.trim(), balance };
         return { accountBook: { ...s.accountBook, accounts: [...s.accountBook.accounts.filter(a => a.id !== id), account] } };
       }),
+      recordObligation: input => {
+        const { id, action, date, account, partial, afterSnapshot, principal, interest, fee } = input;
+        const s = get();
+        const now = moscowClock().date;
+        if (!id || !validDate(input.event.date) || !validDate(date) || date > now ||
+            !validAmount(input.amount) || cents(input.amount) <= 0 || s.accountBook.operations.some(op => op.id === id)) return false;
+        const event = eventsBetween(s, input.event.date, input.event.date).find(e => e.key === input.event.key);
+        if (!event || event.kind !== 'payment' || event.projection) return false;
+        if (action !== 'return' && (s.marks[event.key]?.done || s.accountBook.operations.some(op =>
+          !op.legacy && op.eventKey === event.key && op.status === 'confirmed'))) return false;
+        const led = ledger({ ...s, now });
+        const heldRow = led.heldForPayments.find(row => row.key === event.key && row.accountId === LIFE_ACCOUNT);
+        const held = heldRow?.amount ?? 0;
+        const amount = kopecks(input.amount);
+        const card = account === LIFE_ACCOUNT;
+        const points = action === 'pay' ? [card ? led.cardFrom : led.reserveFrom] : [led.cardFrom, led.reserveFrom];
+        const sameDay = points.some(point => point?.date === date);
+        if (points.some(point => point && date < point.date) || sameDay && !afterSnapshot) return false;
+        if ((card || action !== 'pay') && led.card == null) return false;
+        const base = { id, amount, ...confirmation(date) };
+        let op: AccountOperation;
+        const marks = { ...s.marks };
+        if (action === 'prepare') {
+          const missing = cents(amount) - cents(held);
+          if (!card || missing <= 0 || missing > cents(led.reserve)) return false;
+          const transfer = kopecks(missing / 100);
+          op = { ...base, amount: transfer, type: 'transfer', purpose: 'prepare', accountId: RESERVE_ACCOUNT, toAccountId: LIFE_ACCOUNT,
+            shares: [{ key: event.key, amount: transfer }] };
+        } else if (action === 'return') {
+          if (cents(amount) > cents(held) || cents(amount) > cents(led.card ?? 0) || heldRow && date < heldRow.date) return false;
+          op = { ...base, type: 'transfer', purpose: 'return', accountId: LIFE_ACCOUNT, toAccountId: RESERVE_ACCOUNT,
+            shares: [{ key: event.key, amount }] };
+        } else {
+          if (card ? cents(amount) > cents(Math.min(held, led.card ?? 0)) || heldRow && date < heldRow.date : cents(amount) > cents(led.reserve)) return false;
+          if (partial && cents(amount) >= cents(event.amount)) return false;
+          const paid = { ...base, accountId: account, ...(partial ? { partialFor: event.key } : { eventKey: event.key }),
+            budget: paymentBudget(amount, card ? held : 0, 'separate') };
+          op = event.debtId || event.economicType === 'debt_payment'
+            ? { ...paid, type: 'debt_payment', debtId: event.debtId, principal, interest, fee } : { ...paid, type: 'expense' };
+          if (!partial) {
+            const before = partialPayments(s.accountBook.operations).get(event.key) ?? 0;
+            marks[event.key] = { done: true, paidDate: date, at: base.createdAt, amount: kopecks(amount + before / 100), paidFrom: card ? 'card' : 'reserve' };
+          }
+        }
+        if (!bookOperationAllowed(op, s.accountBook, s.debts, s.expenses)) return false;
+        const operations = appendOperations(s.accountBook.operations, [op]);
+        if (operations === s.accountBook.operations) return false;
+        const update: Partial<Data> = { marks, accountBook: { ...s.accountBook, operations,
+          ...(action !== 'return' ? { paymentAccounts: { ...s.accountBook.paymentAccounts, [event.key]: account } } : {}) } };
+        if (sameDay) Object.assign(update, afterCashPoints(s, points, id, date));
+        const after = ledger({ ...s, ...update, now });
+        if (after.allocationShortfall > led.allocationShortfall || after.reserve < 0 || (after.card ?? 0) < 0) return false;
+        set(update);
+        return true;
+      },
       fundPayment: (id, mode, keys, eventDate, target, amount, date) => {
         const s = get();
         if (!validDate(eventDate) || !validDate(date) || date > moscowClock().date || !validAmount(amount) ||
@@ -410,7 +487,7 @@ export const useStore = create<State>()(
         return s.saveOperation({ id, accountId, toAccountId: RESERVE_ACCOUNT, type: 'transfer', purpose: 'return',
           amount: kopecks(amount), shares: [{ key, amount: kopecks(amount) }], ...confirmation(date) });
       },
-      confirmWeeklyTransfer: (key, amount, date = moscowClock().date) => {
+      confirmWeeklyTransfer: (key, amount, date = moscowClock().date, afterSnapshot = false) => {
         const s = get();
         const monday = key.slice(3);
         const now = moscowClock().date;
@@ -418,16 +495,18 @@ export const useStore = create<State>()(
             s.marks[key]?.done || !validAmount(amount) || cents(amount) <= 0) return false;
         const led = ledger({ ...s, now });
         if (led.lifeAvailable == null || cents(amount) > cents(led.reserve)) return false;
-        const limit = weeklyLimit(s.debts, monday, s.weeklyOverrides);
-        const topUp = weeklyTopUp(limit, led.lifeAvailable);
+        const points = [led.cardFrom, led.reserveFrom];
+        const orderUnknown = points.some(point => point?.date === date && (point.dateOnly || date !== now));
+        if (points.some(point => point && date < point.date) || (orderUnknown && !afterSnapshot)) return false;
+        const topUp = bridgeWeek(s.bridge, monday)?.fromReserve ?? weeklyLimit(s.debts, monday, s.weeklyOverrides);
         if (s.accountBook.paymentRouting === 'life' && cents(amount) !== cents(topUp)) return false;
         const id = s.accountBook.operations.some(op => op.id === key) ? uid() : key;
         const op: AccountOperation = { id, type: 'transfer', purpose: 'weekly', eventKey: key,
           accountId: RESERVE_ACCOUNT, toAccountId: LIFE_ACCOUNT, amount: kopecks(amount), ...confirmation(date),
-          weeklyExcess: Math.max(0, kopecks(amount - topUp)) };
+          weeklyCarry: Math.max(0, led.lifeAvailable) };
         const operations = appendOperations(s.accountBook.operations, [op]);
         if (operations === s.accountBook.operations) return false;
-        set({ accountBook: { ...s.accountBook, operations },
+        set({ ...(afterSnapshot ? afterCashPoints(s, points, id, date) : {}), accountBook: { ...s.accountBook, operations },
           marks: { ...s.marks, [key]: { done: true, amount: op.amount, paidDate: date, at: nowIso() } } });
         return true;
       },
@@ -553,15 +632,16 @@ export const useStore = create<State>()(
         if (topUp > c.actual.reserve || topUp < 0 || c.toReserve < 0 || c.toReserve > c.actual.card) return {};
         const after = { card: kopecks(c.actual.card + topUp - c.toReserve), reserve: kopecks(c.actual.reserve - topUp + c.toReserve) };
         const led = ledger({ ...s, now: date });
-        const nextLimit = weeklyLimit(s.debts, addDays(c.monday, 7), s.weeklyOverrides);
+        const nextMonday = addDays(c.monday, 7);
+        const nextLimit = bridgeWeek(s.bridge, nextMonday)?.fromReserve ?? weeklyLimit(s.debts, nextMonday, s.weeklyOverrides);
         const discrepancy = led.card == null ? 0 : Math.max(0, kopecks(c.actual.card - led.card));
         const unmatchedOnCard = kopecks(led.unmatchedOnCard + discrepancy);
         const available = Math.max(0, kopecks(c.actual.card - led.heldOnCard - led.incomeOnCard - led.unassignedOnCard - discrepancy));
         const entries: AccountOperation[] = [];
-        if (s.accountBook.paymentRouting === 'life' && topUp > 0 && cents(topUp) !== cents(weeklyTopUp(nextLimit, available))) return {};
+        if (s.accountBook.paymentRouting === 'life' && topUp > 0 && cents(topUp) !== cents(nextLimit)) return {};
         const weeklyId = s.accountBook.operations.some(op => op.id === key) ? uid() : key;
         if (topUp > 0) entries.push({ ...confirmation(date), id: weeklyId, eventKey: key, amount: topUp, accountId: RESERVE_ACCOUNT,
-          toAccountId: LIFE_ACCOUNT, type: 'transfer', purpose: 'weekly', weeklyExcess: Math.max(0, kopecks(topUp - weeklyTopUp(nextLimit, available))) });
+          toAccountId: LIFE_ACCOUNT, type: 'transfer', purpose: 'weekly', weeklyCarry: available });
         if (c.toReserve > 0) entries.push({ ...confirmation(date), id: uid(), amount: c.toReserve, accountId: LIFE_ACCOUNT,
           toAccountId: RESERVE_ACCOUNT, type: 'transfer', purpose: 'sweep' });
         const accountBook = { ...s.accountBook, operations: appendOperations(s.accountBook.operations, entries) };

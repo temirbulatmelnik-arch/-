@@ -6,7 +6,8 @@ import { useShallow } from 'zustand/react/shallow';
 import type { CalendarInput } from '../domain/calendar';
 import type { Scenario } from '../domain/coverage';
 import { today } from '../domain/dates';
-import { moscowClock, type HeldPayment, type PaymentPreparation } from '../domain/funds';
+import { budgetWithCarry, moscowClock, type HeldPayment, type PaymentPreparation } from '../domain/funds';
+import { withPlan } from '../domain/plan';
 import type { CalEvent, CategoryId, Expense, Source } from '../domain/types';
 import { useStore } from './store';
 
@@ -138,4 +139,9 @@ export function useCal(): CalendarInput {
 export function useBudgetExpenses() {
   const [expenses, book] = useStore(useShallow(s => [s.expenses, s.accountBook] as const));
   return useMemo(() => budgetExpenses(expenses, book), [expenses, book]);
+}
+
+export function useBudgetOverrides() {
+  const [debts, overrides, operations, plan] = useStore(useShallow(s => [s.debts, s.weeklyOverrides, s.accountBook.operations, s.plan] as const));
+  return useMemo(() => withPlan(plan, () => budgetWithCarry(debts, overrides, operations)), [debts, overrides, operations, plan]);
 }

@@ -1,6 +1,7 @@
+import { budgetWithCarry } from './funds';
 // Откуда деньги на трату: свои (карта жизни), в долг (кредитка) или резерв. Одна логика для листа траты, меток в
 // списках и раскладки месяца: что предложить и что будет после записи.
-import { cashAccount, cents, countsWeekly, LIFE_ACCOUNT, RESERVE_ACCOUNT, rubles } from './accounts';
+import { cashAccount, cents, countsWeekly, LIFE_ACCOUNT, RESERVE_ACCOUNT, rubles, type AccountBook } from './accounts';
 import { bridgeState, weekMoney, type Bridge } from './bridge';
 import { weekStart } from './dates';
 import { num } from './money';
@@ -16,6 +17,7 @@ export interface SpendState {
   debts: Debt[];
   weeklyOverrides: WeeklyOverride[];
   bridge?: Bridge | null;
+  accountBook?: AccountBook;
 }
 
 /** Новый расход по умолчанию использует собственные деньги; кредитка выбирается вручную. */
@@ -42,7 +44,8 @@ export function spendEffect(s: SpendState, x: { amount: number; source: Source; 
   const base = x.skipId ? s.expenses.filter(e => e.id !== x.skipId) : s.expenses;
   const expenses = x.amount > 0 ? [...base, draft] : base;
   const monday = weekStart(x.date);
-  const week = weekMoney(expenses, s.debts, s.weeklyOverrides, s.bridge, monday);
+  const overrides = budgetWithCarry(s.debts, s.weeklyOverrides, s.accountBook?.operations);
+  const week = weekMoney(expenses, s.debts, overrides, s.bridge, monday);
   const thisWeek = monday === weekStart(x.now);
 
   if (week.left < 0) {
@@ -59,7 +62,7 @@ export function spendEffect(s: SpendState, x: { amount: number; source: Source; 
     return { text: st ? `В долг по мосту: ${x.amount > 0 ? 'станет' : 'взято'} ${r(st.used)} из ${r(st.bridge.cap)}` : `В долг: на неделе ещё ${r(week.creditLeft)}`, tone: 'loan' };
   }
   if (thisWeek && x.date === x.now) {
-    const day = dayBudget(expenses, s.debts, s.weeklyOverrides, x.now);
+    const day = dayBudget(expenses, s.debts, overrides, x.now);
     if (day.mode === 'day') return { text: `Сегодня сверх нормы на ${r(day.overDay)}, на неделю останется ${r(week.left)}`, tone: 'warn' };
     const existing = x.skipId ? s.expenses.find(expense => expense.id === x.skipId && expense.date === x.now && expense.source === 'life') : undefined;
     const cashDelta = cents(x.amount) - cents(existing?.amount ?? 0);

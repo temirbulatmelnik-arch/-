@@ -47,7 +47,7 @@ export function buildIcs(events: CalEvent[], o: IcsOptions): string {
     const start = e.date.replace(/-/g, '');
     const desc = e.kind === 'payment'
       ? `${e.dateMode === 'until' ? 'Внести до этой даты' : 'Дата платежа'}. Просрочка недопустима ни на день. Отметьте оплату в «Курсе».`
-      : e.kind === 'weekly' ? 'Вечером долить карту жизни из резерва до недельного лимита: остаток недели остаётся на карте. Откройте «Курс» → «Закрыть неделю» — он посчитает сумму.'
+      : e.kind === 'weekly' ? 'Вечером перевести из резерва утверждённую сумму на неделю. Свободный остаток остаётся на карте и прибавляется к новому лимиту. Откройте «Курс» → «Закрыть неделю» — он посчитает сумму.'
       : 'Проверьте зачисление в банке. После подтверждения в «Курсе» приложение предложит перевести поступление в резерв.';
     lines.push(
       'BEGIN:VEVENT',
@@ -92,7 +92,7 @@ export function buildIcs(events: CalEvent[], o: IcsOptions): string {
     if (o.preparation.sweepOn) addReminder(`income-reserve-${o.preparation.sweepOn}`, o.preparation.sweepOn,
       'Курс · Перевести поступление в резерв', 'Проверьте сумму на карте жизни и подтвердите только выполненный перевод.', 'sweep:life');
     for (const e of events.filter(e => e.kind === 'weekly')) {
-      addReminder(`weekly-${e.key.replace(/[^a-zA-Z0-9-]/g, '-')}`, e.date, 'Курс · Долить карту до недельного лимита',
+      addReminder(`weekly-${e.key.replace(/[^a-zA-Z0-9-]/g, '-')}`, e.date, 'Курс · Пополнить бюджет новой недели',
         'Откройте «Курс» и проверьте, сколько перевести из резерва на основную карту.', e.key);
     }
   }

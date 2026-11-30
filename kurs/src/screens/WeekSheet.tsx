@@ -5,13 +5,13 @@ import { useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Bar, CatIcon, Money, PrimaryButton, SecondaryButton, Sheet } from '../components/ui';
 import { useCoverage } from '../components/Coverage';
-import { DEFAULT_PREPARATION_TIME, weeklyTopUp } from '../domain/funds';
+import { DEFAULT_PREPARATION_TIME } from '../domain/funds';
 import { addDays, ddmm } from '../domain/dates';
 import { CATEGORY } from '../domain/plan';
 import { bridgeWeek } from '../domain/bridge';
 import { weekReport } from '../domain/weekly';
 import { useStore } from '../store/store';
-import { toast, useBudgetExpenses, useMoscowClock, useUi } from '../store/ui';
+import { toast, useBudgetExpenses, useBudgetOverrides, useMoscowClock, useUi } from '../store/ui';
 
 export function WeekSheet() {
   const monday = useUi(s => s.week);
@@ -27,24 +27,27 @@ export function WeekSheet() {
 
 function Body({ monday }: { monday: string }) {
   const expenses = useBudgetExpenses();
-  const [debts, overrides, closure, closeWeek, reopenWeek, bridge] = useStore(useShallow(s => [s.debts, s.weeklyOverrides, s.closures[monday], s.closeWeek, s.reopenWeek, s.bridge] as const));
+  const [debts, closure, closeWeek, reopenWeek, bridge, alreadyFunded] = useStore(useShallow(s => [s.debts, s.closures[monday], s.closeWeek, s.reopenWeek, s.bridge, s.marks[`wk:${addDays(monday, 7)}`]?.done] as const));
+  const overrides = useBudgetOverrides();
   const set = useUi(s => s.set);
   const r = useMemo(() => weekReport(expenses, debts, overrides, monday, bridge), [expenses, debts, overrides, monday, bridge]);
   const led = useLedger();
   const [inspect, setInspect] = useState(false);
+  const [afterSnapshot, setAfterSnapshot] = useState(false);
   const clock = useMoscowClock();
+  const needsOrder = [led.cardFrom, led.reserveFrom].some(point => point?.date === clock.date && point.dateOnly);
   const { cov } = useCoverage('cautious');
   const canClose = clock.date > r.sunday || clock.date === r.sunday && clock.time >= DEFAULT_PREPARATION_TIME;
   const horizon = addDays(r.sunday, 7);
   const tight = !!(cov.shortage && cov.shortage.date <= horizon || cov.accountRisk && cov.accountRisk.date <= horizon);
   const available = led.card == null ? null : led.lifeAvailable;
-  const topUp = available == null ? 0 : weeklyTopUp(r.nextLimit, available);
+  const topUp = alreadyFunded || available == null ? 0 : bridgeWeek(bridge, addDays(monday, 7))?.fromReserve ?? r.nextLimit;
   const budget = Math.max(1, r.limit);
   const list = useMemo(() => expenses.filter(e => e.date >= monday && e.date <= r.sunday).sort((a, b) => b.date.localeCompare(a.date)), [expenses, monday, r.sunday]);
 
   const close = (topUp: number) => {
     if (!canClose) return;
-    if (topUp > 0 && !useStore.getState().confirmWeeklyTransfer(`wk:${addDays(monday, 7)}`, topUp)) {
+    if (topUp > 0 && !useStore.getState().confirmWeeklyTransfer(`wk:${addDays(monday, 7)}`, topUp, clock.date, afterSnapshot)) {
       toast('Пополнение уже отмечено или остатки требуют сверки');
       return;
     }
@@ -101,7 +104,7 @@ function Body({ monday }: { monday: string }) {
         <div className="card space-y-2 p-4">
           <h3 className="font-medium">{canClose ? 'Проверить и закрыть неделю' : 'План следующей недели'}</h3>
           <p className="text-sm">Лимит <Money value={r.nextLimit} kopecks />. {available == null ? 'Нужна сверка карты.' :
-            <>Свободно на карте <Money value={available} kopecks /> · до лимита <Money value={topUp} kopecks />.</>}</p>
+            <>Свободно на карте <Money value={available} kopecks /> · пополнение <Money value={topUp} kopecks />.</>}</p>
           {(tight || topUp > led.reserve || !led.reserveVerified) && <p className="text-[13px] text-warn">
             {!led.reserveVerified ? 'Сверьте резерв перед переводом.' : topUp > led.reserve ? <>В резерве не хватает <Money value={topUp - led.reserve} kopecks />.</>
               : 'Проверьте покрытие ближайших обязательств перед переводом.'}
@@ -111,7 +114,10 @@ function Body({ monday }: { monday: string }) {
             <details>
               <summary className="min-h-11 cursor-pointer py-2 text-[13px] text-sea">Закрыть без новой сверки</summary>
               <div className="space-y-1">
-                {topUp > 0 && <SecondaryButton onClick={() => close(topUp)} disabled={topUp > led.reserve || available == null || !led.reserveVerified} className="w-full">Подтвердить сделанный перевод</SecondaryButton>}
+                {needsOrder && topUp > 0 && <label className="flex gap-2 text-sm">
+                  <input type="checkbox" checked={afterSnapshot} onChange={e => setAfterSnapshot(e.target.checked)} /> Перевод прошёл после сверки
+                </label>}
+                {topUp > 0 && <SecondaryButton onClick={() => close(topUp)} disabled={topUp > led.reserve || available == null || !led.reserveVerified || needsOrder && !afterSnapshot} className="w-full">Подтвердить сделанный перевод</SecondaryButton>}
                 <button type="button" className="min-h-11 w-full text-[13px] text-muted" onClick={() => close(0)}>Закрыть неделю без перевода</button>
               </div>
             </details>

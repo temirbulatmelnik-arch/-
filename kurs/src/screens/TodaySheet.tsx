@@ -6,14 +6,13 @@ import { Hold } from '../components/Hold';
 import { AnimatePresence, motion } from 'motion/react';
 import { spring, SwipeRow } from '../components/motion';
 import { useMemo } from 'react';
-import { useShallow } from 'zustand/react/shallow';
 import { ExpenseRow } from '../components/rows';
 import { Money, PrimaryButton, Sheet } from '../components/ui';
 import { dayMonth, plural, weekdayFull } from '../domain/dates';
 import { dayBudget, explainDailySpending, type DayBudget } from '../domain/summary';
 import type { Expense } from '../domain/types';
 import { useStore } from '../store/store';
-import { toast, useBudgetExpenses, useToday, useUi } from '../store/ui';
+import { toast, useBudgetExpenses, useBudgetOverrides, useToday, useUi } from '../store/ui';
 import { useLedger } from './Checkup';
 import { horizonUnverified } from '../domain/financialView';
 import { positionBeforeIncome } from '../domain/coverage';
@@ -22,7 +21,8 @@ import { CATEGORY } from '../domain/plan';
 export function useTodaySpends() {
   const now = useToday();
   const expenses = useBudgetExpenses();
-  const [debts, overrides] = useStore(useShallow(s => [s.debts, s.weeklyOverrides] as const));
+  const debts = useStore(s => s.debts);
+  const overrides = useBudgetOverrides();
   return useMemo(() => {
     const list = expenses.filter(e => e.date === now).reverse();
     return { now, budget: dayBudget(expenses, debts, overrides, now), counted: list };

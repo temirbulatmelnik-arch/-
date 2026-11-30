@@ -1,7 +1,8 @@
 import { cents, kopecks, LIFE_ACCOUNT, RESERVE_ACCOUNT, rubles, type AccountOperation, type PaymentBudget, type PaymentShare } from './accounts';
 import { federalHoliday, workdayOnOrBefore } from './workdays';
 import { addDays } from './dates';
-import type { CalEvent, EventMark, ReserveMove } from './types';
+import { weeklyLimit } from './plan';
+import type { CalEvent, Debt, EventMark, ReserveMove, WeeklyOverride } from './types';
 
 export const DEFAULT_PREPARATION_TIME = '20:00';
 
@@ -19,6 +20,16 @@ export function preparationInstant(date: string, time: string) {
 }
 
 export const weeklyTopUp = (limit: number, available: number) => rubles(Math.max(0, cents(limit) - cents(available)));
+
+/** Добавляет только свободный остаток, зафиксированный при пополнении этой недели. */
+export function budgetWithCarry(debts: Debt[], overrides: WeeklyOverride[], operations: AccountOperation[] = []): WeeklyOverride[] {
+  const extra = operations.flatMap(op => {
+    if (op.type !== 'transfer' || op.purpose !== 'weekly' || op.status !== 'confirmed' || !op.eventKey || !op.weeklyCarry) return [];
+    const from = op.eventKey.slice(3);
+    return [{ from, to: addDays(from, 6), amount: kopecks(weeklyLimit(debts, from, overrides) + op.weeklyCarry) }];
+  });
+  return extra.length ? [...extra, ...overrides] : overrides;
+}
 
 export function paymentBudget(amount: number, held: number, remainder: 'weekly' | 'separate' | 'unknown' = 'unknown'): PaymentBudget {
   const prepared = Math.min(Math.max(0, cents(held)), cents(amount));

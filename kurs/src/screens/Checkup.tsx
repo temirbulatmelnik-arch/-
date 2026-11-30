@@ -10,7 +10,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { motion } from 'motion/react';
 import { AmountInput, Money, PrimaryButton, SecondaryButton, Sheet } from '../components/ui';
 import { addDays, ddmm, today, weekStart } from '../domain/dates';
-import { DEFAULT_PREPARATION_TIME, moscowClock, weeklyTopUp } from '../domain/funds';
+import { DEFAULT_PREPARATION_TIME, moscowClock } from '../domain/funds';
 import { checkupPlan, ledger, MATCH, weekLeftover, type CardLedger, type Ledger } from '../domain/ledger';
 import { num, parseAmount, round } from '../domain/money';
 import type { Debt } from '../domain/types';
@@ -92,8 +92,7 @@ function Body({ monday }: { monday: string }) {
     Math.max(0, balance - led.incomeOnCard - led.heldOnCard - led.unassignedOnCard - unmatched);
   const plan = useMemo(() => {
     const choice = checkupPlan({ expenses, debts, overrides, bridge, marks, monday, leftover, incomeOnCard: 0 });
-    const topUp = marks[`wk:${addDays(monday, 7)}`]?.done ? 0 : weeklyTopUp(choice.nextLimit, leftover);
-    return { ...choice, topUp, net: topUp };
+    return choice;
   }, [expenses, debts, overrides, bridge, marks, monday, leftover]);
   const [sent, setSent] = useState('');
   useEffect(() => setSent(String(Math.abs(plan.net))), [plan.net]);

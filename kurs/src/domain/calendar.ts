@@ -122,7 +122,7 @@ export function eventsBetween(input: CalendarInput, rangeFrom: string, rangeTo: 
     }
   }
 
-  // воскресенье вечером: долить карту жизни из резерва до лимита следующей недели (ключ — по её понедельнику).
+  // воскресенье вечером: перевести утверждённую сумму на следующую неделю (ключ — по её понедельнику).
   // В календаре — полный лимит как оценка; сколько долито на самом деле, записывает закрытие недели.
   for (let sun = addDays(weekStart(from), 6); sun <= to; sun = addDays(sun, 7)) {
     const mon = addDays(sun, 1);
@@ -222,7 +222,8 @@ export function eventsBetween(input: CalendarInput, rangeFrom: string, rangeTo: 
       if (singleCard && (e.kind === 'payment' || cashIncomeEvent(e))) {
         const historic = confirmedAccounts.get(e.key) ?? (mark?.paidFrom === 'card' ? LIFE_ACCOUNT
           : mark?.paidFrom === 'reserve' ? RESERVE_ACCOUNT : e.accountId);
-        return { ...e, accountId: mark?.done ? historic : LIFE_ACCOUNT,
+        const route = e.kind === 'payment' && accounts?.[e.key] === RESERVE_ACCOUNT ? RESERVE_ACCOUNT : LIFE_ACCOUNT;
+        return { ...e, accountId: mark?.done ? historic : route,
           ...(e.kind === 'payment' && !mark?.done ? { prepareOn: undefined } : {}) };
       }
       return e.kind === 'payment' ? { ...e,

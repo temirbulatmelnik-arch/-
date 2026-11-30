@@ -58,7 +58,7 @@ interface Authorization {
 }
 
 export type AccountOperation = OperationBase & (
-  { type: 'transfer'; toAccountId: string; purpose?: 'weekly' | 'sweep' | 'prepare' | 'return' | 'unassigned'; shares?: PaymentShare[]; weeklyExcess?: number }
+  { type: 'transfer'; toAccountId: string; purpose?: 'weekly' | 'sweep' | 'prepare' | 'return' | 'unassigned'; shares?: PaymentShare[]; weeklyExcess?: number; weeklyCarry?: number }
   | { type: 'allocation'; shares: PaymentShare[]; existingCash?: boolean; toWeekly?: never }
   | { type: 'allocation'; toWeekly: true; shares?: never; existingCash?: never }
   | { type: 'loan_disbursement'; debtId: string; splitPlanId?: string; debtBooked?: boolean; auditId?: string }
@@ -220,7 +220,7 @@ export function validOperation(op: AccountOperation): boolean {
       if (op.purpose === 'sweep') return !op.eventKey && op.toAccountId === RESERVE_ACCOUNT;
       if (op.purpose === 'unassigned') return !op.eventKey && op.toAccountId === LIFE_ACCOUNT;
       if (op.purpose === 'weekly') return op.eventKey?.startsWith('wk:') === true && op.accountId === RESERVE_ACCOUNT &&
-        op.toAccountId === LIFE_ACCOUNT && (op.weeklyExcess == null ||
+        op.toAccountId === LIFE_ACCOUNT && (op.weeklyCarry == null || validAmount(op.weeklyCarry) && op.weeklyCarry >= 0) && (op.weeklyExcess == null ||
         (validAmount(op.weeklyExcess) && op.weeklyExcess >= 0 && cents(op.weeklyExcess) <= cents(op.amount)));
       return op.purpose == null;
     case 'allocation': return !op.eventKey && op.accountId !== RESERVE_ACCOUNT &&

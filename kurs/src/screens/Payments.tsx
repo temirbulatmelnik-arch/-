@@ -120,9 +120,9 @@ export function Payments() {
   );
 }
 
-function SwipeEvent({ e, mark, now, showDate = false }: { e: CalEvent; mark?: EventMark; now: string; showDate?: boolean }) {
+function SwipeEvent({ e, mark, now, showDate = false, onOpen }: { e: CalEvent; mark?: EventMark; now: string; showDate?: boolean; onOpen?: () => void }) {
   const set = useUi(s => s.set);
-  const open = () => set({ event: e });
+  const open = () => { onOpen?.(); set({ event: e }); };
   const row = <EventRow e={e} mark={mark} now={now} showDate={showDate} onClick={open} />;
   if (!actionableEvent(e)) return row;
   const label = mark?.done ? 'Детали записи' : 'Проверить и подтвердить';
@@ -203,7 +203,8 @@ function DayCard({ date, cov, day, events, marks, now, onClose }: {
       </div>}
       <h3 className="text-sm font-medium">События дня</h3>
       {events.length || day?.extra.length ? <div className="card divide-y divide-line">
-        {events.map(event => <SwipeEvent key={event.key} e={event} mark={marks[event.key]} now={now} />)}
+        {events.map(event => <SwipeEvent key={event.key} e={event} mark={marks[event.key]} now={now}
+          onOpen={event.kind === 'payment' && !event.projection ? onClose : undefined} />)}
         {day?.extra.map(row => <div key={row.title} className="flex justify-between gap-3 p-3 text-sm">
           <span>{row.title}</span><Money value={-row.delta} kopecks />
         </div>)}

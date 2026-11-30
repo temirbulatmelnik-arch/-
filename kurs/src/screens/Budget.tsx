@@ -18,7 +18,7 @@ import { bySource } from '../domain/sources';
 import { monthByCategory, weekSummary } from '../domain/summary';
 import type { CategoryId, Expense, Source } from '../domain/types';
 import { useStore } from '../store/store';
-import { toast, useBudgetExpenses, useToday, useUi } from '../store/ui';
+import { toast, useBudgetExpenses, useBudgetOverrides, useToday, useUi } from '../store/ui';
 
 
 type SourceFilter = 'all' | Source;
@@ -30,7 +30,8 @@ export function Budget() {
   const now = useToday();
   const enter = useEnter();
   const expenses = useBudgetExpenses();
-  const [debts, wishes, overrides] = useStore(useShallow(s => [s.debts, s.wishes, s.weeklyOverrides] as const));
+  const [debts, wishes] = useStore(useShallow(s => [s.debts, s.wishes] as const));
+  const overrides = useBudgetOverrides();
   const book = useStore(s => s.accountBook);
   const recent = useMemo(() => Array.from({ length: 4 }, (_, index) => {
     const monday = addDays(weekStart(now), -(index + 1) * 7);

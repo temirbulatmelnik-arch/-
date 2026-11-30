@@ -69,7 +69,7 @@ export function TodayOverview({ cash, reserveDate, payment, horizon, cov, scenar
         {payment && payment.total > 0 && <div className="nv-funding" role="meter" aria-label="Подготовлено к платежу" aria-valuemin={0} aria-valuemax={payment.total} aria-valuenow={payment.prepared}>
           <span style={{ '--fill': `${Math.min(100, 100 * payment.prepared / payment.total)}%` } as CSSProperties} />
         </div>}
-        {payment && <small>{funded ? 'Подготовлено' : payment.toFund == null ? 'Проверить счёт' : <>Подготовить <Money value={payment.toFund} kopecks /></>}</small>}
+        {payment && <small>{payment.accountId === 'reserve' ? 'С резерва' : funded ? 'Подготовлено' : payment.toFund == null ? 'Проверить счёт' : <>Подготовить <Money value={payment.toFund} kopecks /></>}</small>}
       </button>
       <button type="button" className="nv-flow nf-panel nf-press" data-tone="aqua" onClick={() => set({ workSheet: true })}>
         <Glyph icon={ArrowDownLeft} />
