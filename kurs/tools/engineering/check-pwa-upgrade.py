@@ -102,6 +102,7 @@ def file_at(page, filename):
         data.get_by_role('button', name='Сохранить', exact=True).evaluate('button => button.click()')
     path = artifacts / filename
     download.value.save_as(path)
+    expect(page.get_by_text('Сохраните файл в «Файлы» или iCloud Drive', exact=True)).to_be_visible()
     raw = json.loads(path.read_text())
     assert raw['app'] == 'kurs', 'Expected a native backup, not an exchange file'
     return raw, path
