@@ -135,7 +135,11 @@ export function fundingBalanceKnown(led: Pick<Ledger, 'card' | 'reserveVerified'
 type CashPoint = { at?: string; date: string; dateOnly?: boolean; checkupId?: string; moveId?: string; excludedIds?: string[]; capture?: SnapshotCapture };
 type CardRef = JournalAnchor & CashPoint & { unmatchedOnCard?: number };
 
-const fromBalance = (b: CardBalance): CardRef => ({ ...b, dateOnly: !b.at, includedIds: b.operationIds });
+const fromBalance = (b: CardBalance): CardRef => ({
+  ...b, dateOnly: !b.at, includedIds: b.operationIds,
+  legacyLocalCard: b.source === 'manual' && b.kind === 'available' && !b.capture &&
+    Array.isArray(b.operationIds) && Array.isArray(b.includedExpenseIds),
+});
 const fromCheckup = (c: Checkup): CardRef => ({ at: c.at, date: c.date, amount: c.after.card, includedIds: c.operationIds, checkupId: c.id, excludedIds: c.excludedIds, unmatchedOnCard: c.unmatchedOnCard, capture: c.capture });
 const time = (at?: string) => at ? Date.parse(at) : 0;
 export function compareCashPoints(a: CashPoint, b: CashPoint) {

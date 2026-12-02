@@ -559,18 +559,21 @@ export function positionBeforeIncome(input: CoverageInput, from: string) {
     (e.confidence === 'confirmed' || e.confidence === 'regular' || e.incomeKind && REGULAR.has(e.incomeKind))) ?? null;
   const until = income?.date ?? horizon;
   if (!input.cash || input.cash[LIFE_ACCOUNT] == null || input.cash[RESERVE_ACCOUNT] == null) {
-    return { income, until, available: null, shortage: null, accountRisk: null };
+    return { income, until, available: null, shortage: null, accountRisk: null, limitingStep: null };
   }
   const weekKey = `wk:${weekStart(from)}`;
   const events = candidates.flatMap(event => {
     if (event.kind === 'income') return [];
+    // Без даты выплаты число будущих недель условно. Они остаются в общем прогнозе,
+    // а дневное ограничение сохраняет текущую неделю и обязательства на всём горизонте.
+    if (!income && event.kind === 'weekly' && event.key.startsWith('wk:') && event.key > weekKey) return [];
     const projected = projectedEvent(event, 'cautious');
     return projected && projected.date <= until ? [projected] : [];
   });
   const cov = coverage(model, from, 'cautious', until, { events, prepayments: [], excludeFundedWeek: weekKey });
   const available = cov.shortage || cov.accountRisk?.reason === 'insufficient'
     ? 0 : rubles(Math.max(0, Math.min(cents(cov.start), cents(cov.min?.balance ?? cov.start))));
-  return { income, until, available, shortage: cov.shortage, accountRisk: cov.accountRisk };
+  return { income, until, available, shortage: cov.shortage, accountRisk: cov.accountRisk, limitingStep: cov.min };
 }
 
 export function discretionaryLiquidityCap(input: CoverageInput, from: string): number | null {

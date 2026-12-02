@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { EMPTY_BOOK, type AccountOperation } from './accounts';
 import { coverage, coverageInput, COVERAGE_SCENARIOS, positionBeforeIncome, safePrepayment, type CoverageInput } from './coverage';
 import type { CalEvent, Expense } from './types';
+import { availableToday, dayBudget } from './summary';
+import { addDays } from './dates';
 
 const date = '2026-11-23';
 const payment: CalEvent = { key: 'bill', title: 'Автоплатёж', kind: 'payment', date: '2026-11-24', dateMode: 'exact', amount: 8000, accountId: 'debit' };
@@ -14,6 +16,33 @@ function input(events: CalEvent[], cash: CoverageInput['cash']): CoverageInput {
 }
 
 describe('платёжеспособность по счетам', () => {
+  it('разрешает дневной бюджет уже обеспеченной недели без будущих доходов', () => {
+    const now = '2026-11-25';
+    const state = input([], { life: 10_000, reserve: 50_000 });
+    state.reserve = 50_000;
+    state.lifeAvailable = 10_000;
+    state.cal.accountBook = { ...EMPTY_BOOK, paymentRouting: 'life', paymentAccounts: { [payment.key]: 'reserve' } };
+    state.cal.weeklyOverrides = Array.from({ length: 7 }, (_, index) => {
+      const monday = addDays(date, index * 7);
+      return { from: monday, to: addDays(monday, 6), amount: 10_000 };
+    });
+    const daily = () => availableToday(dayBudget(state.expenses, state.debts, state.cal.weeklyOverrides, now),
+      state.lifeAvailable!, positionBeforeIncome(state, now).available);
+    expect(daily()).toBe(2_000);
+    state.expenses = [{ id: 'shop', date: now, amount: 504.45, source: 'life', category: 'groceries', createdAt: '' }];
+    state.cash!.life = state.lifeAvailable = 9_495.55;
+    expect(daily()).toBe(1_495.55);
+    expect(coverage(state, now).shortage).not.toBeNull();
+
+    state.cal.oneOff = [{ ...payment, date: '2026-12-08', title: 'Погашение', amount: 65_000, accountId: 'reserve' }];
+    expect(positionBeforeIncome(state, now)).toMatchObject({ available: 0,
+      shortage: { date: '2026-12-08', title: 'Погашение', amount: 5_504.45 } });
+    expect(daily()).toBe(0);
+
+    state.cal.oneOff[0].amount = 55_000;
+    expect(positionBeforeIncome(state, now)).toMatchObject({ available: 0, shortage: null,
+      accountRisk: { date: '2026-12-08', title: 'Погашение', amount: 5_000, reason: 'insufficient' } });
+  });
   it('показывает кассовый риск на карте при достаточной сумме всех счетов и зарплате в тот же день', () => {
     const cov = coverage(input([payment, salary], { debit: 2000, reserve: 380000, life: 1000 }), date, 'cautious');
     expect(cov.shortage).toBeNull();

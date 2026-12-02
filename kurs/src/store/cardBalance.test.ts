@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyExchange, normalize, parseExchange } from '../domain/exchange';
 import { addDays, today } from '../domain/dates';
 import { ledger } from '../domain/ledger';
+import { dryRunFinanceMigration } from '../domain/financeMigration';
+import { EMPTY_BOOK } from '../domain/accounts';
 
 const storage = new Map<string, string>();
 vi.stubGlobal('window', { localStorage: {
@@ -39,6 +41,31 @@ describe('остаток карты «Свои»', () => {
     state().setCardBalance({ amount: 2000, date: today(), source: 'manual' });
     state().addExpenses([expense()]);
     expect(balance()).toBe(1650);
+  });
+
+  it('восстанавливает из копии RC 3.6 порядок покупок относительно локальной сверки', () => {
+    const date = today();
+    const before = { ...expense(), id: 'already-reflected', amount: 40, createdAt: date + 'T09:00:00Z' };
+    const after = { ...expense(), id: 'same-day-purchase', amount: 95, createdAt: date + 'T11:00:00Z' };
+    const backup = { ...JSON.parse(state().exportData()), accountBook: EMPTY_BOOK, expenses: [before, after], cardBalance: {
+      amount: 10_000, date, at: date + 'T10:00:00Z', source: 'manual', kind: 'available',
+      includedExpenseIds: [before.id], operationIds: [`expense:${before.id}`],
+    } };
+    const migrated = dryRunFinanceMigration(backup, date);
+    expect(migrated.canCommit).toBe(true);
+    expect(ledger(migrated.state)).toMatchObject({ card: 9_905, reconciliation: [] });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(state().importData(backup)).toBe(true);
+      expect(ledger(state())).toMatchObject({ card: 9_905, reconciliation: [] });
+      expect(state().expenses).toHaveLength(2);
+    }
+    // У сверки без локальной границы порядок из времени записи не выводится.
+    const { at, ...dateOnly } = backup.cardBalance;
+    expect(state().importData({ ...backup, cardBalance: dateOnly })).toBe(true);
+    expect(ledger(state())).toMatchObject({ card: 10_000,
+      reconciliation: [{ kind: 'snapshot_order', date, amount: 95 }] });
+    expect(state().importData({ ...backup, expenses: [before, { ...after, occurredAt: date + 'T09:30:00Z' }] })).toBe(true);
+    expect(ledger(state())).toMatchObject({ card: 10_000, reconciliation: [] });
   });
 
   it('сравнивает моменты сверки и покупки с разными смещениями', () => {

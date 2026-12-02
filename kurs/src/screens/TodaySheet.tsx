@@ -55,14 +55,22 @@ export function TodayDetails({ summary }: { summary?: boolean }) {
   const { lifeAvailable } = useLedger();
   const { input } = useCoverage('cautious');
   const provisional = horizonUnverified(input);
-  const liquidityCap = positionBeforeIncome(input, now).available;
+  const { available: liquidityCap, shortage, accountRisk, limitingStep } = positionBeforeIncome(input, now);
+  const routeGap = accountRisk?.reason === 'insufficient' && accountRisk.amount != null
+    ? { ...accountRisk, amount: accountRisk.amount } : null;
+  const gap = routeGap && (!shortage || routeGap.date < shortage.date) ? routeGap : shortage;
+  const money = (amount: number) => `${amount.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽`;
+  const limitText = gap
+    ? `${dayMonth(gap.date)} · ${gap.title}. Не хватает ${money(gap.amount)}${gap === routeGap ? ' на счёте списания' : ''}.`
+    : limitingStep ? `${dayMonth(limitingStep.date)} · ${limitingStep.title}. С учётом этого расхода доступно ${money(liquidityCap ?? 0)}.`
+      : 'Доступная сумма ограничена текущим остатком.';
   const explanation = explainDailySpending(b, lifeAvailable, liquidityCap);
   const note = provisional
     ? { text: 'Показан остаток по дневному бюджету. Доступность денег с учётом платежей требует банковской сверки.', over: false }
     : lifeAvailable == null && b.mode === 'ok'
     ? { text: 'Для суммы, доступной сегодня, нужен остаток карты по банку.', over: false }
-    : liquidityCap != null && liquidityCap < b.canSpend && b.mode === 'ok'
-      ? { text: 'Доступная сумма уменьшена с учётом ближайших платежей.', over: false }
+    : liquidityCap != null && lifeAvailable != null && liquidityCap < b.canSpend && liquidityCap <= lifeAvailable && b.mode === 'ok'
+      ? { text: limitText, over: false }
     : lifeAvailable != null && b.mode === 'ok' && lifeAvailable < b.canSpend
     ? { text: `На неделю на карте свободно ${lifeAvailable.toLocaleString('ru-RU')} ₽.`, over: false }
     : dayNote(b);

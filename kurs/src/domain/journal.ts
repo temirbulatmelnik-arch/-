@@ -90,6 +90,8 @@ export interface JournalAnchor extends BankBalance {
   decisions?: SnapshotDecision[];
   /** Historical checks retained different same-day policies for the two accounts. */
   legacyManualOnly?: boolean;
+  /** RC 3.6 saved the local card checkpoint time and a roster of recorded operations. */
+  legacyLocalCard?: boolean;
 }
 
 export function journalSnapshotOrder(op: JournalEntry, anchor: JournalAnchor, accountId?: string): SnapshotOrder {
@@ -99,12 +101,18 @@ export function journalSnapshotOrder(op: JournalEntry, anchor: JournalAnchor, ac
   if (op.date === anchor.date && (anchor.excludedIds?.includes(op.id) || id && anchor.excludedIds?.includes(id))) return 'after';
   if (id && anchor.includedExpenseIds?.includes(id)) return 'included';
   if (op.legacy === 'reserve' && !op.at) return 'included';
+  const order = snapshotOrder(op, anchor, id);
+  if (order === 'unknown' && anchor.legacyLocalCard && accountId === LIFE_ACCOUNT &&
+      op.legacyExpense && op.origin === 'manual' && !op.at && anchor.at && op.createdAt) {
+    const recorded = new Date(op.createdAt);
+    const captured = new Date(anchor.at);
+    if (+recorded > +captured && today(recorded) === anchor.date && today(captured) === anchor.date) return 'after';
+  }
   if (op.legacyExpense && !anchor.kind && (anchor.at || anchor.legacyRecordedAt) && !op.at &&
       (!anchor.legacyManualOnly || op.origin === 'manual')) {
     // Explicit compatibility for pre-2.9 locally timed snapshots. New bank points never use a backdated row's creation time.
     return snapshotOrder({ ...op, at: op.createdAt }, { ...anchor, at: anchor.at ?? anchor.legacyRecordedAt }, id);
   }
-  const order = snapshotOrder(op, anchor, id);
   return op.legacy && order === 'unknown' ? 'included' : order;
 }
 
