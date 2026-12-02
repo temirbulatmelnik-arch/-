@@ -3,8 +3,8 @@ import { useState } from 'react';
 import { AmountInput, Field, PrimaryButton, Sheet } from '../components/ui';
 import { LIFE_ACCOUNT } from '../domain/accounts';
 import { parseAmount } from '../domain/money';
-import { uid, useStore } from '../store/store';
-import { toast, useToday, useUi } from '../store/ui';
+import { uid } from '../store/store';
+import { commitFinance, toast, useToday, useUi } from '../store/ui';
 
 export function BonusSheet() {
   const b = useUi(s => s.bonus);
@@ -20,13 +20,14 @@ function Body() {
   const now = useToday();
   const ev = useUi(s => s.bonus?.event);
   const set = useUi(s => s.set);
-  const applyBonus = useStore(s => s.applyBonus);
   const [id] = useState(uid);
   const [amount, setAmount] = useState(ev ? String(ev.amount) : '');
   const [date, setDate] = useState(now);
   const value = parseAmount(amount) ?? 0;
-  const receive = () => {
-    if (!applyBonus({ id, amount: value, accountId: LIFE_ACCOUNT, title: ev?.title ?? 'Премия', eventKey: ev?.key, date })) {
+  const receive = async () => {
+    const saved = await commitFinance(state => state.applyBonus({ id, amount: value, accountId: LIFE_ACCOUNT, title: ev?.title ?? 'Премия', eventKey: ev?.key, date }));
+    if (!saved) return;
+    if (!saved.value) {
       toast('Поступление уже учтено или данные неполны');
       return;
     }

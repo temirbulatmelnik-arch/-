@@ -1,0 +1,23 @@
+name: Kurs browser regressions
+description: Verify concurrent financial operations on the compiled PWA using synthetic data
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Install Playwright browsers
+      shell: bash
+      run: |
+        python -m pip install playwright==1.62.0
+        python -m playwright install --with-deps chromium webkit
+    - name: R36 in Chromium
+      shell: bash
+      working-directory: kurs
+      run: python tools/engineering/check-concurrent-finance.py --engine chromium
+    - name: R36 in WebKit
+      shell: bash
+      working-directory: kurs
+      run: python tools/engineering/check-concurrent-finance.py --engine webkit

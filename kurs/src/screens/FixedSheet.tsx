@@ -6,7 +6,7 @@ import { monthKey, today } from '../domain/dates';
 import { parseAmount } from '../domain/money';
 import type { FixedItem } from '../domain/types';
 import { useStore } from '../store/store';
-import { toast, useUi } from '../store/ui';
+import { commitFinance, toast, useUi } from '../store/ui';
 
 export function FixedSheet() {
   const open = useUi(s => s.fixed);
@@ -22,15 +22,21 @@ interface Draft { id: string; name: string; day: string; amount: string; from?: 
 
 function Body({ onClose }: { onClose: () => void }) {
   const fixed = useStore(s => s.fixed);
-  const setFixed = useStore(s => s.setFixed);
+  const [original] = useState(fixed);
   const [rows, setRows] = useState<Draft[]>(fixed.map(f => ({ ...f, day: String(f.day), amount: String(f.amount) })));
   const patch = (i: number, p: Partial<Draft>) => setRows(r => r.map((x, j) => (j === i ? { ...x, ...p } : x)));
   const total = rows.reduce((s, r) => s + (parseAmount(r.amount) ?? 0), 0);
   const valid = rows.every(r => r.name.trim() && Number(r.day) >= 1 && Number(r.day) <= 31 && (parseAmount(r.amount) ?? 0) > 0);
 
-  const save = () => {
+  const save = async () => {
     const list: FixedItem[] = rows.map(r => ({ id: r.id, name: r.name.trim(), day: Number(r.day), amount: parseAmount(r.amount)!, ...(r.from ? { from: r.from } : {}), ...(r.note ? { note: r.note } : {}) }));
-    setFixed(list);
+    const result = await commitFinance(state => {
+      if (JSON.stringify(state.fixed) !== JSON.stringify(original)) return false;
+      state.setFixed(list);
+      return true;
+    });
+    if (!result) return;
+    if (!result.value) { toast('Список изменился. Откройте обязательные платежи заново'); return; }
     toast('Обязательные платежи сохранены');
     onClose();
   };

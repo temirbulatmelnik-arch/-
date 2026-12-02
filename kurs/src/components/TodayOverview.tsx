@@ -12,7 +12,7 @@ import { Money } from './ui';
 import '../preview/neva-flow.css';
 
 type Horizon = ReturnType<typeof positionBeforeIncome>;
-type Cash = Pick<Ledger, 'cardFrom' | 'lifeAvailable' | 'heldOnCard' | 'reserve' | 'reserveVerified' | 'cashAccounts' | 'totalCash'>;
+type Cash = Pick<Ledger, 'cardFrom' | 'lifeAvailable' | 'heldOnCard' | 'reserve' | 'reserveVerified' | 'cashAccounts' | 'totalCash' | 'reconciliation' | 'unmatchedOnCard'>;
 
 export function TodayOverview({ cash, reserveDate, payment, horizon, cov, scenario, provisional, children, onAccounts, onCard, onReserve, onPayment, onForecast }: {
   cash: Cash; reserveDate?: string; payment?: PaymentPreparation; horizon: Horizon; cov: Coverage; scenario: Scenario; provisional: boolean;
@@ -31,7 +31,9 @@ export function TodayOverview({ cash, reserveDate, payment, horizon, cov, scenar
     { label: 'Резерв', short: 'Резерв', value: cash.reserve, icon: ShieldCheck, open: onReserve },
   ];
   const amounts = [...parts.map(({ value }) => value == null ? null : cents(value)), others];
-  const total = cash.totalCash == null ? null : cents(cash.totalCash);
+  const ownKnown = cash.unmatchedOnCard === 0;
+  const amountUnverified = cash.reconciliation.some(issue => issue.kind === 'snapshot_order' || issue.kind === 'journal_integrity');
+  const total = cash.totalCash == null || !ownKnown ? null : cents(cash.totalCash);
   const showBar = !!cash.cardFrom && cash.reserveVerified && total != null && total > 0
     && amounts.every(value => value != null && value >= 0) && amounts.reduce<number>((sum, value) => sum + (value ?? 0), 0) === total;
   return <div className="nv-stack nf-flow nf-home">
@@ -40,7 +42,7 @@ export function TodayOverview({ cash, reserveDate, payment, horizon, cov, scenar
         <h2><IconLabel icon={Waves}>Свои деньги</IconLabel></h2>
         <span className="nf-tag">По учёту</span>
       </header>
-      <div className="nf-total">{cash.totalCash == null ? 'Нужна сверка' : <Money value={cash.totalCash} approx={!cash.reserveVerified} kopecks />}</div>
+      <div className="nf-total">{total == null ? 'Нужна сверка' : <Money value={rubles(total)} approx={!cash.reserveVerified || amountUnverified} kopecks />}</div>
       {showBar && <div className="nf-money-bar" aria-hidden="true">
         {amounts.map((value, index) => value ? <span key={index} data-part={index} style={{ width: `${value / total * 100}%` }} /> : null)}
       </div>}
@@ -49,7 +51,7 @@ export function TodayOverview({ cash, reserveDate, payment, horizon, cov, scenar
           onClick={open} aria-label={`${label}, ${value == null ? 'нужна сверка' : value.toLocaleString('ru-RU') + ' ₽'}`}>
           <Glyph icon={icon} size={18} />
           <span>{short}</span>
-          <strong>{value == null ? 'Сверить' : <Money value={value} approx={index === 2 && !cash.reserveVerified} kopecks />}</strong>
+          <strong>{value == null ? 'Сверить' : <Money value={value} approx={amountUnverified || index === 2 && !cash.reserveVerified} kopecks />}</strong>
         </button>)}
       </div>
       {cash.cashAccounts.length > 0 && <Jump icon={WalletCards} label="На других счетах" onClick={onAccounts}>

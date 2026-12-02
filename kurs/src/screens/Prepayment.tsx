@@ -10,7 +10,7 @@ import { accountOptions, validDate, type PayoffTerms } from '../domain/accounts'
 import { RESERVE_BUFFER } from '../domain/plan';
 import type { CashIssue, Mode, RepaymentCashflow, RepaymentChoice, RepaymentProduct, RepaymentResult } from '../domain/prepayment';
 import type { RepaymentRequest } from '../domain/prepayment.worker';
-import { useCal, useMoscowClock, toast } from '../store/ui';
+import { commitFinance, useCal, useMoscowClock, toast } from '../store/ui';
 import { useStore } from '../store/store';
 import { useLedger } from './Checkup';
 
@@ -357,12 +357,15 @@ function TermsFields({ id, date, onSaved }: { id: string; date: string; onSaved:
   const [rateHigh, setHigh] = useState(terms?.rateHigh == null ? '' : String(terms.rateHigh * 100));
   const [confirmed, setConfirmed] = useState(!!terms?.partialConfirmed);
   const [modes, setModes] = useState(terms?.loanModes ?? []);
-  const save = () => {
+  const save = async () => {
     const value = parseAmount(amount);
     const percent = (text: string) => text.trim() ? Number(text.replace(',', '.')) / 100 : undefined;
     const data: PayoffTerms = { ...(value == null ? {} : { closeDate: on, closeAmount: value }), partialConfirmed: confirmed,
       partialFee: parseAmount(fee) ?? undefined, rateLow: percent(rateLow), rateHigh: percent(rateHigh), ...(loan ? { loanModes: modes } : {}) };
-    if ((amount.trim() && value == null) || !useStore.getState().savePayoffTerms(id, data)) { toast('Проверьте сумму, дату и ставки'); return; }
+    if (amount.trim() && value == null) { toast('Проверьте сумму, дату и ставки'); return; }
+    const saved = await commitFinance(state => state.savePayoffTerms(id, data));
+    if (!saved) return;
+    if (!saved.value) { toast('Проверьте сумму, дату и ставки'); return; }
     toast('Условия сохранены для прогноза');
     onSaved();
   };

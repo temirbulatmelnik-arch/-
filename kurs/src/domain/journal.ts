@@ -1,5 +1,5 @@
 import { payrollReceiptParts } from './payrollReceipts';
-import { accountMovement, canonicalBook, cashAccount, cents, EMPTY_BOOK, LIFE_ACCOUNT, linkedExpenseId, recordedAfter, RESERVE_ACCOUNT, rubles, type AccountBook, type AccountOperation, type BankBalance } from './accounts';
+import { accountMovement, canonicalBook, cashAccount, cents, debtMovement, EMPTY_BOOK, externalOperationKey, LIFE_ACCOUNT, linkedExpenseId, postings, RESERVE_ACCOUNT, reviewedSnapshotOrder, rubles, snapshotOrder, validAmount, type AccountBook, type AccountOperation, type BankBalance, type SnapshotDecision, type SnapshotOrder } from './accounts';
 import { today } from './dates';
 import type { CalEvent, EventMark, Expense, ReserveMove } from './types';
 
@@ -16,12 +16,14 @@ interface JournalInput {
 type JournalEntry = AccountOperation;
 
 export interface JournalReview {
-  kind: 'possible_duplicate' | 'snapshot_order' | 'unknown_funding' | 'unknown_route';
+  kind: 'possible_duplicate' | 'snapshot_order' | 'snapshot_edit' | 'unknown_funding' | 'unknown_route' | 'journal_integrity';
   operationId: string;
   accountId: string;
   date: string;
   amount: number;
   relatedId?: string;
+  snapshotId?: string;
+  effect?: number;
 }
 
 /** Older marks and reserve logs are read in one place. New commands write explicit book operations. */
@@ -82,24 +84,32 @@ export function materializeJournal<T extends JournalInput>(state: T, refresh = f
 
 export interface JournalAnchor extends BankBalance {
   includedExpenseIds?: string[];
-  excludedIds?: string[];
+  snapshotId?: string;
+  debtId?: string;
+  legacyRecordedAt?: string;
+  decisions?: SnapshotDecision[];
   /** Historical checks retained different same-day policies for the two accounts. */
   legacyManualOnly?: boolean;
 }
 
-export function journalEntryAfter(op: JournalEntry, anchor: JournalAnchor) {
+export function journalSnapshotOrder(op: JournalEntry, anchor: JournalAnchor, accountId?: string): SnapshotOrder {
   const id = linkedExpenseId(op);
-  if (op.date === anchor.date && (anchor.excludedIds?.includes(op.id) || id && anchor.excludedIds?.includes(id))) return true;
-  if (anchor.includedIds?.includes(op.id) || id && anchor.includedExpenseIds?.includes(id)) return false;
-  if (op.legacy === 'reserve' && !op.at) return false;
-  if (op.legacy) return op.date !== anchor.date ? op.date > anchor.date
-    : !!op.at && !!anchor.at && Date.parse(op.at) > Date.parse(anchor.at);
-  if (op.legacyExpense) {
-    const at = op.at ?? (!anchor.legacyManualOnly || op.origin === 'manual' ? op.createdAt : undefined);
-    return recordedAfter({ ...op, id: id ?? op.id, at }, { ...anchor, includedIds: anchor.includedIds ?? anchor.includedExpenseIds });
+  const decision = accountId ? reviewedSnapshotOrder(anchor.decisions, op, anchor.debtId ? debtMovement(op, anchor.debtId) : accountMovement(op, accountId)) : undefined;
+  if (decision) return decision;
+  if (op.date === anchor.date && (anchor.excludedIds?.includes(op.id) || id && anchor.excludedIds?.includes(id))) return 'after';
+  if (id && anchor.includedExpenseIds?.includes(id)) return 'included';
+  if (op.legacy === 'reserve' && !op.at) return 'included';
+  if (op.legacyExpense && !anchor.kind && (anchor.at || anchor.legacyRecordedAt) && !op.at &&
+      (!anchor.legacyManualOnly || op.origin === 'manual')) {
+    // Explicit compatibility for pre-2.9 locally timed snapshots. New bank points never use a backdated row's creation time.
+    return snapshotOrder({ ...op, at: op.createdAt }, { ...anchor, at: anchor.at ?? anchor.legacyRecordedAt }, id);
   }
-  return recordedAfter(op, anchor);
+  const order = snapshotOrder(op, anchor, id);
+  return op.legacy && order === 'unknown' ? 'included' : order;
 }
+
+export const journalEntryAfter = (op: JournalEntry, anchor: JournalAnchor, accountId?: string) =>
+  journalSnapshotOrder(op, anchor, accountId) === 'after';
 
 export function journalAccount(entries: JournalEntry[], account: string, anchor: JournalAnchor | null, asOf: string) {
   const issues: JournalReview[] = [];
@@ -107,32 +117,34 @@ export function journalAccount(entries: JournalEntry[], account: string, anchor:
   let authorization = 0;
   let postedKnown = anchor?.kind !== 'available';
   for (const op of entries) {
-    const included = anchor?.includedIds?.includes(op.id);
-    if (anchor && anchor.kind !== 'posted' && included && op.accountId === account &&
+    const included = anchor?.includedIds?.includes(op.id) && !anchor.excludedIds?.includes(op.id);
+    const capturedHold = anchor?.capture?.authorizationIds?.includes(op.id) ?? included;
+    if (anchor && anchor.kind !== 'posted' && included && capturedHold && op.accountId === account &&
         (op.type === 'expense' || op.type === 'credit_purchase') && !op.cashBooked) {
       if (op.authorization && op.status === 'voided') {
         posted += cents(op.amount);
         continue;
       }
       if (op.authorization && op.status === 'confirmed') postedKnown = false;
-      if (op.authorizationBase && op.status === 'confirmed' && op.date <= asOf &&
-          recordedAfter(op, { ...anchor, includedIds: undefined })) {
-        posted += cents(op.authorizationBase.amount) - cents(op.amount);
+      if (op.authorizationBase && op.status === 'confirmed' && op.date <= asOf) {
+        const change = cents(op.authorizationBase.amount) - cents(op.amount);
+        const order = reviewedSnapshotOrder(anchor.decisions, op, change) ??
+          snapshotOrder(op, { ...anchor, includedIds: undefined });
+        if (order === 'after') posted += change;
+        if (order === 'unknown' && change) issues.push({ kind: 'snapshot_order', operationId: op.id, accountId: account,
+          date: op.date, amount: op.amount, effect: rubles(change), snapshotId: anchor.snapshotId });
         continue;
       }
     }
     if (op.status !== 'confirmed' || op.date > asOf || (account === RESERVE_ACCOUNT && op.reserveIncluded)) continue;
     const effect = accountMovement(op, account);
     if (!effect) continue;
-    const expenseId = linkedExpenseId(op) ?? '';
-    if (anchor && op.date === anchor.date && !op.legacy && (!op.at || !anchor.at) &&
-        !anchor.includedIds?.includes(op.id) && !anchor.includedExpenseIds?.includes(expenseId) &&
-        !anchor.excludedIds?.includes(op.id) && !anchor.excludedIds?.includes(expenseId)) {
-      issues.push({ kind: 'snapshot_order', operationId: op.id, accountId: account, date: op.date, amount: op.amount });
-    }
     const hold = 'authorization' in op && op.authorization;
     if (anchor?.kind === 'posted' && hold) { authorization += effect; continue; }
-    if (!anchor && (op.legacy || op.legacyExpense) || anchor && !journalEntryAfter(op, anchor)) continue;
+    const order = anchor ? journalSnapshotOrder(op, anchor, account) : op.legacy || op.legacyExpense ? 'included' : 'after';
+    if (order === 'unknown') issues.push({ kind: 'snapshot_order', operationId: op.id, accountId: account,
+      date: op.date, amount: op.amount, effect: rubles(effect), snapshotId: anchor?.snapshotId });
+    if (order !== 'after') continue;
     if (hold) authorization += effect;
     else posted += effect;
   }
@@ -144,9 +156,27 @@ const words = (value?: string) => value?.toLocaleLowerCase('ru').replace(/[^\p{L
 /** A same-day amount can only suggest an issue. Require calendar/merchant evidence as well, and preserve both rows. */
 export function journalReview(s: JournalInput & { fixed?: { id: string; name: string }[] }, entries: JournalEntry[], now: string): JournalReview[] {
   const names = new Map(s.fixed?.map(row => [row.id, words(row.name)]));
-  return entries.flatMap(op => {
+  const edits: JournalReview[] = (s.accountBook?.expenseReconciliation ?? []).flatMap(row => row.before.date <= now && !row.dismissedAt ? [{
+    kind: 'snapshot_edit', operationId: `expense:${row.before.id}`, relatedId: row.before.id, snapshotId: row.snapshotId,
+    accountId: cashAccount(row.before) ?? row.before.creditCard ?? 'credit-unclassified', date: row.before.date,
+    amount: row.before.amount, effect: rubles(cents(row.before.amount) - cents(row.proposed?.amount ?? 0)),
+  }] : []);
+  const ids = new Set<string>();
+  const externalKeys = new Set<string>();
+  const expenses = new Set<string>();
+  return [...edits, ...entries.flatMap(op => {
     if (op.status !== 'confirmed' || op.date > now) return [];
     const findings: JournalReview[] = [];
+    const expenseId = linkedExpenseId(op);
+    const externalKey = externalOperationKey(op);
+    const legs = postings(op);
+    if (ids.has(op.id) || externalKey && externalKeys.has(externalKey) || expenseId && expenses.has(expenseId) ||
+        !validAmount(op.amount) || legs.some(leg => !Number.isSafeInteger(leg.amount)) || legs.reduce((sum, leg) => sum + leg.amount, 0) !== 0) {
+      findings.push({ kind: 'journal_integrity', operationId: op.id, accountId: op.accountId, date: op.date, amount: op.amount });
+    }
+    ids.add(op.id);
+    if (externalKey) externalKeys.add(externalKey);
+    if (expenseId) expenses.add(expenseId);
     if (op.legacyExpense && op.cashBooked) findings.push({ kind: 'unknown_route', operationId: op.id,
       accountId: op.accountId, date: op.date, amount: op.amount, relatedId: linkedExpenseId(op) });
     if ('budget' in op && op.budget?.unknown) findings.push({ kind: 'unknown_funding', operationId: op.id,
@@ -161,7 +191,7 @@ export function journalReview(s: JournalInput & { fixed?: { id: string; name: st
       }
     }
     return findings;
-  });
+  })];
 }
 
 /** Offer grouped review only when both sides have one candidate and agree on the account. */
@@ -173,4 +203,10 @@ export function groupablePaymentMatches(issues: JournalReview[], expenses: Expen
         possible.filter(other => other.operationId === issue.operationId || other.relatedId === issue.relatedId).length !== 1) return [];
     return [{ ...issue, relatedId: expense.id }];
   });
+}
+
+export function queueExpenseReview(book: AccountBook, snapshotId: string, before: Expense, proposed: Expense | undefined, at: string): AccountBook {
+  const same = book.expenseReconciliation?.some(row => !row.dismissedAt && row.snapshotId === snapshotId && row.before.id === before.id &&
+    JSON.stringify(row.proposed) === JSON.stringify(proposed));
+  return same ? book : { ...book, expenseReconciliation: [...book.expenseReconciliation ?? [], { snapshotId, before, proposed, at }] };
 }

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: tonus-pages
@@ -17,12 +17,17 @@ concurrency:
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/claude/plugin-marketplace-ecc-add-7184im'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     env:
       # адрес сайта нужен для готовых профилей iPhone (tonus.mobileconfig, linia/linia.mobileconfig, kurs/kurs.mobileconfig)
       SITE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -39,7 +44,9 @@ jobs:
         run: npm ci && npm test && SITE_URL="${SITE}linia/" npm run build
       - name: Курс
         working-directory: kurs
-        run: npm ci && npm test && SITE_URL="${SITE}kurs/" npm run build
+        run: npm ci && SITE_URL="${SITE}kurs/" node tools/engineering/quality-gate.mjs
+      - name: Браузерные проверки Курса
+        uses: ./.github/actions/kurs-browser-tests
       - name: Выложить сайт в ветку gh-pages
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

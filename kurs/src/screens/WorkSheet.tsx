@@ -3,7 +3,7 @@ import { annualIncome, INCOME_GROUPS } from '../domain/annualIncome';
 import { auditPayroll } from '../domain/payrollAudit';
 import { payrollRegister } from '../domain/payrollRegister';
 import { compare2027Coverage } from '../domain/coverage';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Field, Money, PrimaryButton, SecondaryButton, Segmented, Sheet } from '../components/ui';
 import { accountOptions, cents, LIFE_ACCOUNT, rubles, validDate } from '../domain/accounts';
 import { cashIncomeEvent, eventsBetween, incomeStatus, INCOME_STATUS_LABEL } from '../domain/calendar';
@@ -11,7 +11,8 @@ import { addDays, addMonths, daysBetween, ddmm, ddmmyyyy, monthKey, monthName, t
 import { parseAmount } from '../domain/money';
 import { isRegularWork, payComponents, payRateOn, progressiveTax, UNIT_2027, UNIT_REFERENCE, vacationDays, vacationGross, validPayroll, workPayments, with2027Unit, type PayrollProfile, type PayRate, type Vacation } from '../domain/payroll';
 import { uid, useStore } from '../store/store';
-import { toast, useCal, useToday, useUi } from '../store/ui';
+import { stableJson } from '../store/financeStorage';
+import { commitFinance, toast, useCal, useToday, useUi } from '../store/ui';
 
 export function WorkSheet() {
   const open = useUi(s => s.workSheet);
@@ -52,7 +53,7 @@ function UnitCoverage() {
 }
 
 function PayrollReceiptLink({ profile }: { profile: PayrollProfile }) {
-  const { accountBook, marks, linkPayrollReceipt } = useStore();
+  const { accountBook, marks } = useStore();
   const [receiptId, setReceipt] = useState('');
   const [keys, setKeys] = useState<string[]>([]);
   const documents = Object.entries(profile.actual ?? {}).filter(([key, doc]) => doc.payDate && doc.net && !marks[key]?.done);
@@ -74,9 +75,10 @@ function PayrollReceiptLink({ profile }: { profile: PayrollProfile }) {
       <input type="checkbox" checked={keys.includes(key)} onChange={event => setKeys(list => event.target.checked ? [...list, key] : list.filter(id => id !== key))} />
       <span>{doc.title ?? 'Начисление по документу'} · {ddmm(doc.payDate!)} · <Money value={doc.net!} kopecks /></span>
     </label>)}
-    {receipt && <SecondaryButton disabled={!keys.length || total !== cents(receipt.amount)} onClick={() => {
-      if (linkPayrollReceipt(receiptId, keys)) { setReceipt(''); setKeys([]); toast('Расчётный листок связан с зачислением'); }
-      else toast('Проверьте состояние зачисления и документа');
+    {receipt && <SecondaryButton disabled={!keys.length || total !== cents(receipt.amount)} onClick={async () => {
+      const committed = await commitFinance(state => state.linkPayrollReceipt(receiptId, keys));
+      if (committed?.value) { setReceipt(''); setKeys([]); toast('Расчётный листок связан с зачислением'); }
+      else if (committed) toast('Проверьте состояние зачисления и документа');
     }}>Подтвердить состав зачисления</SecondaryButton>}
   </details>;
 }
@@ -251,7 +253,7 @@ const asTexts = (r?: PayRate): Record<RateField, string> => ({
 
 function WorkSettings() {
   const now = useToday();
-  const { work, accountBook, saveWork } = useStore();
+  const { work, accountBook } = useStore();
   const latest = work?.rates.reduce<PayRate | undefined>((last, r) => !last || r.from > last.from ? r : last, undefined);
   const [start, setStart] = useState(work?.from ?? now);
   const [from, setFrom] = useState(latest?.from ?? now);
@@ -271,7 +273,7 @@ function WorkSettings() {
   const [quarterDate, setQuarterDate] = useState(work?.quarterlyBonus?.from ?? today());
   const [quarterDay, setQuarterDay] = useState(work?.quarterlyBonus?.day.toString() ?? '');
   const [quarterMonths, setQuarterMonths] = useState(work?.quarterlyBonus?.months.join(', ') ?? '');
-  const [preview, setPreview] = useState<PayrollProfile | null>(null);
+  const [preview, setPreview] = useState<{ profile: PayrollProfile; base: PayrollProfile | null } | null>(null);
   const save = () => {
     const unit = parseAmount(values.unit), positionUnits = parseAmount(values.positionUnits), rankUnits = parseAmount(values.rankUnits);
     const seniority = parseAmount(values.seniority), conditions = parseAmount(values.conditions), monthlyBonus = parseAmount(values.monthlyBonus);
@@ -295,7 +297,7 @@ function WorkSettings() {
       day: Number(quarterDay), gross: parseAmount(quarterGross) ?? 0 } : undefined;
     const next = { ...work, from: start, rates, accountId, advancesBy: mode, workingHours, absenceHours, taxBase: tax, quarterlyBonus };
     if (!validPayroll(next)) { toast('Проверьте даты действия и значения'); return; }
-    setPreview(next);
+    setPreview({ profile: next, base: work });
   };
 
   return <>
@@ -352,8 +354,14 @@ function WorkSettings() {
       <Field label="График действует с"><input className="field" type="date" value={quarterDate} onChange={e => setQuarterDate(e.target.value)} /></Field>
     </details>
     <PrimaryButton onClick={save}>Предпросмотр параметров</PrimaryButton>
-    {preview && <SalaryPreview profile={preview} before={work} now={now} onCancel={() => setPreview(null)} onSave={() => {
-      if (!saveWork(preview)) { toast('Проверьте даты и значения'); return; }
+    {preview && <SalaryPreview profile={preview.profile} before={preview.base} now={now} onCancel={() => setPreview(null)} onSave={async () => {
+      const committed = await commitFinance(state => {
+        if (stableJson(state.work) !== stableJson(preview.base)) return 'stale';
+        return state.saveWork(preview.profile) ? 'saved' : 'invalid';
+      });
+      if (!committed) return;
+      if (committed.value === 'stale') { toast('Параметры изменились. Вернитесь к полям и обновите предпросмотр.'); return; }
+      if (committed.value === 'invalid') { toast('Проверьте даты и значения'); return; }
       setEditRateDate(from); setPreview(null); toast('Параметры сохранены');
     }} />}
     <p className="text-xs text-muted">Периоды отпуска доступны в разделе «Отпуск».</p>
@@ -383,8 +391,13 @@ function SalaryPreview({ profile, before, now, onSave, onCancel }: {
 
 function Vacations({ profile }: { profile: PayrollProfile }) {
   const now = useToday();
-  const saveWork = useStore(s => s.saveWork);
   const [v, setV] = useState<Vacation | null>(null);
+  const editedVacation = useRef<Vacation | undefined>(undefined);
+  const selectVacation = (vacation: Vacation, existing: boolean) => {
+    editedVacation.current = existing ? vacation : undefined;
+    setV(vacation);
+  };
+  const baseRemaining = useRef(profile.vacationDaysRemaining);
   const [remaining, setRemaining] = useState(profile.vacationDaysRemaining?.toString() ?? '');
   const update = (patch: Partial<Vacation>) => setV(old => old ? { ...old, ...patch } : old);
   const vacations = profile.vacations ?? [];
@@ -405,9 +418,25 @@ function Vacations({ profile }: { profile: PayrollProfile }) {
     const year = row.from.slice(0, 4);
     daysByYear.set(year, (daysByYear.get(year) ?? 0) + vacationDays(row, profile.workingHours).calendar);
   }
-  const save = () => {
-    const list = v ? [...vacations.filter(r => r.id !== v.id), v] : vacations;
-    if (!saveWork({ ...profile, vacations: list, vacationDaysRemaining: parseAmount(remaining) ?? undefined })) { toast('Проверьте даты и пересечения'); return; }
+  const save = async () => {
+    const newRemaining = parseAmount(remaining) ?? undefined;
+    const committed = await commitFinance(state => {
+      const current = state.work;
+      if (!current) return { status: 'stale' } as const;
+      const periods = current.vacations ?? [];
+      if (v && stableJson(periods.find(row => row.id === v.id)) !== stableJson(editedVacation.current)) return { status: 'stale' } as const;
+      const changed = newRemaining !== baseRemaining.current;
+      if (changed && current.vacationDaysRemaining !== baseRemaining.current) return { status: 'stale' } as const;
+      const result = changed ? newRemaining : current.vacationDaysRemaining;
+      const list = v ? [...periods.filter(row => row.id !== v.id), v] : periods;
+      return state.saveWork({ ...current, vacations: list, vacationDaysRemaining: result })
+        ? { status: 'saved', remaining: result } as const : { status: 'invalid' } as const;
+    });
+    if (!committed) return;
+    if (committed.value.status === 'stale') { toast('Данные отпуска изменились. Сверьте период и остаток дней.'); return; }
+    if (committed.value.status === 'invalid') { toast('Проверьте даты и пересечения'); return; }
+    baseRemaining.current = committed.value.remaining;
+    setRemaining(committed.value.remaining?.toString() ?? '');
     setV(null); toast('Отпуск сохранён');
   };
   return <>
@@ -439,7 +468,7 @@ function Vacations({ profile }: { profile: PayrollProfile }) {
         {profile.vacationDaysRemaining != null && <>Остаток по кадровым данным {profile.vacationDaysRemaining} дн.</>}</p>
       {vacations.map(row => {
         const days = vacationDays(row, profile.workingHours);
-        return <button key={row.id} type="button" className="block text-left text-[14px] text-sea" onClick={() => setV(row)}>
+        return <button key={row.id} type="button" className="block text-left text-[14px] text-sea" onClick={() => selectVacation(row, true)}>
           {ddmmyyyy(row.from)} — {ddmmyyyy(row.to)} · дней {days.calendar} · {row.status === 'approved' ? 'утверждён' : row.status === 'taken' ? 'отгулян' : 'запланирован'}
           {row.allowance && ' · три оклада'}
           <span className="block text-[12.5px] text-muted">
@@ -448,7 +477,7 @@ function Vacations({ profile }: { profile: PayrollProfile }) {
           </span>
         </button>;
       })}
-      <SecondaryButton className="w-full" onClick={() => setV({ id: uid(), from: now, to: now, status: 'planned' })}>Добавить период</SecondaryButton>
+      <SecondaryButton className="w-full" onClick={() => selectVacation({ id: uid(), from: now, to: now, status: 'planned' }, false)}>Добавить период</SecondaryButton>
     </div>
     <div className="card space-y-3 p-4">
       <Field label="Остаток дней по кадровым данным"><input className="field" inputMode="numeric" value={remaining} onChange={e => setRemaining(e.target.value)} /></Field>

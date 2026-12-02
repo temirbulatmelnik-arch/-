@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react';
 import { Field, Money, PrimaryButton, SecondaryButton, Segmented, Sheet } from '../components/ui';
-import { accountOptions, cashAccount, cents, LIFE_ACCOUNT, monthDebtActivity, RESERVE_ACCOUNT, validDate, type AccountOperation, type CashAccount } from '../domain/accounts';
+import { accountOptions, cashAccount, cents, LIFE_ACCOUNT, monthDebtActivity, RESERVE_ACCOUNT, validDate, type AccountOperation, type CashAccount, type SplitDebit, type SplitPlan } from '../domain/accounts';
 import { eventsBetween } from '../domain/calendar';
 import { addDays, ddmmyyyy, monthKey } from '../domain/dates';
 import { parseAmount } from '../domain/money';
 import { uid, useStore } from '../store/store';
-import { toast, useCal, useToday, useUi } from '../store/ui';
+import { commitFinance, toast, useCal, useToday, useUi } from '../store/ui';
+import { canonical, exchangeRevision } from '../domain/exchange';
 import { useLedger } from './Checkup';
+import { SnapshotReview } from '../components/SnapshotReview';
 
 export function FinanceSheet() {
   const open = useUi(s => s.finance);
@@ -29,6 +31,7 @@ function Accounts() {
   const set = useUi(s => s.set);
   const now = useToday();
   const [account, setAccount] = useState<CashAccount | null>(null);
+  const [stressBase, setStressBase] = useState(book.stress);
   const [stressDate, setStressDate] = useState(book.stress?.date ?? now);
   const [stressAmount, setStressAmount] = useState(book.stress ? String(book.stress.amount) : '');
   const [stressAccount, setStressAccount] = useState(book.stress?.accountId ?? RESERVE_ACCOUNT);
@@ -40,6 +43,7 @@ function Accounts() {
       <AccountRow name="Резерв" value={led.reserveVerified ? led.reserve : null} onClick={() => show({ reserve: true })} />
       {led.cashAccounts.map(a => <AccountRow key={a.id} name={a.name} value={a.expected} onClick={() => setAccount(a)} />)}
     </div>
+    <SnapshotReview ledger={led} />
     {account ? <AccountForm key={account.id} account={account} close={() => setAccount(null)} />
       : <SecondaryButton className="w-full" onClick={() => setAccount({ id: uid(), name: '' })}>Добавить дебетовый счёт</SecondaryButton>}
     {led.unclassifiedCredit.length > 0 && <div className="card p-4">
@@ -52,11 +56,19 @@ function Accounts() {
       <Field label="Дата необходимого расхода"><input className="field" type="date" min={now} value={stressDate} onChange={e => setStressDate(e.target.value)} /></Field>
       <Field label="Сумма"><input className="field" inputMode="decimal" value={stressAmount} onChange={e => setStressAmount(e.target.value)} /></Field>
       <AccountSelect label="Счёт" value={stressAccount} set={setStressAccount} />
-      <SecondaryButton className="w-full" onClick={() => {
+      <SecondaryButton className="w-full" onClick={async () => {
         const amount = parseAmount(stressAmount);
-        if (amount && validDate(stressDate) && stressDate >= now) { useStore.getState().setStress({ date: stressDate, amount, accountId: stressAccount }); toast('Стресс-сценарий обновлён'); }
-        else if (!stressAmount.trim()) { useStore.getState().setStress(undefined); toast('Расход удалён из стресс-сценария'); }
-        else toast('Укажите дату и сумму');
+        if (stressAmount.trim() && (!amount || !validDate(stressDate) || stressDate < now)) { toast('Укажите дату и сумму'); return; }
+        const next = amount ? { date: stressDate, amount, accountId: stressAccount } : undefined;
+        const saved = await commitFinance(state => {
+          if (canonical(state.accountBook.stress) !== canonical(stressBase)) return false;
+          state.setStress(next);
+          return true;
+        });
+        if (!saved) return;
+        if (!saved.value) { toast('Сценарий изменился в другом окне. Откройте счета заново'); return; }
+        setStressBase(next);
+        toast(next ? 'Стресс-сценарий обновлён' : 'Расход удалён из стресс-сценария');
       }}>Сохранить сценарий</SecondaryButton>
     </div>
   </>;
@@ -69,6 +81,7 @@ function AccountRow({ name, value, onClick }: { name: string; value: number | nu
 }
 
 function AccountForm({ account, close }: { account: CashAccount; close: () => void }) {
+  const [snapshotRevision] = useState(() => exchangeRevision(useStore.getState()));
   const [name, setName] = useState(account.name);
   const [balance, setBalance] = useState('');
   const entered = balance.trim() ? parseAmount(balance) : undefined;
@@ -77,8 +90,15 @@ function AccountForm({ account, close }: { account: CashAccount; close: () => vo
     <Field label="Сверенный остаток сегодня" hint="Оставьте пустым, если баланс не проверяли.">
       <input className="field" inputMode="decimal" value={balance} onChange={e => setBalance(e.target.value)} />
     </Field>
-    <PrimaryButton disabled={!name.trim() || entered === null} onClick={() => {
-      useStore.getState().saveCashAccount(account.id, name, entered ?? undefined); close(); toast('Счёт сохранён');
+    <PrimaryButton disabled={!name.trim() || entered === null} onClick={async () => {
+      const saved = await commitFinance(state => {
+        if (exchangeRevision(state) !== snapshotRevision) return false;
+        state.saveCashAccount(account.id, name, entered ?? undefined);
+        return true;
+      });
+      if (!saved) return;
+      if (!saved.value) { toast('Данные изменились. Откройте счёт заново и проверьте остаток'); return; }
+      close(); toast('Счёт сохранён');
     }}>Сохранить счёт</PrimaryButton>
   </div>;
 }
@@ -172,8 +192,10 @@ function Journal() {
       Погашение за счёт нового займа повышает риск. Журнал учтёт фактическое списание, выдачу займа зарегистрируйте отдельно.
     </p>}
     {preview.cashBooked && <p className="text-[13px] text-muted">Денежный остаток уже содержит эту операцию.</p>}
-    <PrimaryButton onClick={() => {
-      if (!useStore.getState().saveOperation(preview)) { toast('Проверьте реквизиты, разбивку и наличие дубля'); return; }
+    <PrimaryButton onClick={async () => {
+      const saved = await commitFinance(state => state.saveOperation(preview));
+      if (!saved) return;
+      if (!saved.value) { toast('Проверьте реквизиты, разбивку и наличие дубля'); return; }
       setPreview(null); setAmount(''); setNote(''); setExternalId(''); setOldKey(''); setAuditId(''); toast('Операция сохранена');
     }}>Подтвердить запись</PrimaryButton>
     <SecondaryButton className="w-full" onClick={() => setPreview(null)}>Вернуться к редактированию</SecondaryButton>
@@ -287,7 +309,7 @@ function Split() {
   const now = useToday();
   const book = useStore(s => s.accountBook);
   const [debt, setDebt] = useState('');
-  const [planId, setPlanId] = useState('');
+  const [planBase, setPlanBase] = useState<SplitPlan>();
   const [name, setName] = useState('');
   const [schedule, setSchedule] = useState('');
   const [payoff, setPayoff] = useState('');
@@ -295,7 +317,7 @@ function Split() {
   const [date, setDate] = useState(now);
   const [amount, setAmount] = useState('');
   const [replaces, setReplaces] = useState<string[]>([]);
-  const [debitId, setDebitId] = useState('');
+  const [debitBase, setDebitBase] = useState<SplitDebit>();
   const splitDebts = cal.debts.filter(d => d.kind === 'split');
   const debtIds = useMemo(() => new Set(splitDebts.map(d => d.id)), [splitDebts]);
   const candidates = eventsBetween({ ...cal, accountBook: { ...book, splitDebits: [] } },
@@ -305,7 +327,7 @@ function Split() {
     <div className="card space-y-3 p-4">
       <h3 className="font-medium">Планы Сплита</h3>
       {book.splitPlans.map(p => <button key={p.id} type="button" className="block text-left text-[14px] text-sea" onClick={() => {
-        setPlanId(p.id); setDebt(p.debtId); setName(p.name); setSchedule(p.schedule.map(s => `${s.date} ${s.amount}`).join('\n')); setPayoff(p.payoff ? String(p.payoff.amount) : ''); setReplaceParent(!!p.replacesKeys?.length);
+        setPlanBase(p); setDebt(p.debtId); setName(p.name); setSchedule(p.schedule.map(s => `${s.date} ${s.amount}`).join('\n')); setPayoff(p.payoff ? String(p.payoff.amount) : ''); setReplaceParent(!!p.replacesKeys?.length);
       }}>{p.name}{p.payoff ? <> · закрытие <Money value={p.payoff.amount} /> на {ddmmyyyy(p.payoff.date)}</> : ''}</button>)}
       <Field label="Обязательство"><select className="field" value={debt} onChange={e => setDebt(e.target.value)}>
         <option value="">Выберите долг</option>{splitDebts.map(d => <option key={d.id} value={d.id}>{d.short}</option>)}
@@ -318,7 +340,7 @@ function Split() {
         Строки заменяют прежнюю сводную оценку за эти месяцы
       </label>
       <Field label="Стоимость полного закрытия по банку сегодня"><input className="field" value={payoff} onChange={e => setPayoff(e.target.value)} inputMode="decimal" /></Field>
-      <SecondaryButton className="w-full" onClick={() => {
+      <SecondaryButton className="w-full" onClick={async () => {
         if (!debt || !name.trim()) { toast('Укажите долг и название'); return; }
         const rows = schedule.trim() ? schedule.trim().split('\n').map(line => {
           const [date, ...rest] = line.trim().split(/\s+/);
@@ -326,16 +348,24 @@ function Split() {
         }) : [];
         if (rows.some(r => !validDate(r.date) || r.amount == null || r.amount <= 0)) { toast('Проверьте строки графика'); return; }
         const amount = parseAmount(payoff);
-        useStore.getState().saveSplitPlan({ id: planId || uid(), debtId: debt, name: name.trim(),
+        const next = { id: planBase?.id ?? uid(), debtId: debt, name: name.trim(),
           schedule: rows.map(r => ({ date: r.date, amount: r.amount! })),
-          ...(replaceParent ? { replacesKeys: [...new Set(rows.map(r => `pay:${debt}:${monthKey(r.date)}`))] } : {}), ...(amount == null ? {} : { payoff: { date: now, amount } }) });
-        setPlanId(''); setName(''); setSchedule(''); setPayoff(''); toast('План сохранён');
+          ...(replaceParent ? { replacesKeys: [...new Set(rows.map(r => `pay:${debt}:${monthKey(r.date)}`))] } : {}), ...(amount == null ? {} : { payoff: { date: now, amount } }) };
+        const saved = await commitFinance((state, _, read) => {
+          const current = state.accountBook.splitPlans.find(row => row.id === next.id);
+          if (canonical(current) !== canonical(planBase)) return 'stale';
+          state.saveSplitPlan(next);
+          return read().accountBook.splitPlans.some(row => row === next) ? 'saved' : 'invalid';
+        });
+        if (!saved) return;
+        if (saved.value !== 'saved') { toast(saved.value === 'stale' ? 'План изменился в другом окне. Выберите его снова' : 'Проверьте график и сумму закрытия'); return; }
+        setPlanBase(undefined); setName(''); setSchedule(''); setPayoff(''); toast('План сохранён');
       }}>Сохранить план</SecondaryButton>
     </div>
     <div className="card space-y-3 p-4">
       <h3 className="font-medium">Общее автосписание</h3>
       {book.splitDebits.map(entry => <button key={entry.id} type="button" className="block text-sea" onClick={() => {
-        setDebitId(entry.id); setDate(entry.date); setAmount(String(entry.amount)); setReplaces(entry.replacesKeys);
+        setDebitBase(entry); setDate(entry.date); setAmount(String(entry.amount)); setReplaces(entry.replacesKeys);
       }}>{ddmmyyyy(entry.date)} · <Money value={entry.amount} /></button>)}
       <Field label="Дата списания"><input className="field" type="date" value={date} onChange={e => { setDate(e.target.value); setReplaces([]); }} /></Field>
       <Field label="Общая сумма из банка"><input className="field" inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
@@ -345,12 +375,20 @@ function Split() {
         <input type="checkbox" checked={replaces.includes(e.key)} onChange={() => setReplaces(replaces.includes(e.key) ? replaces.filter(x => x !== e.key) : [...replaces, e.key])} />
         {ddmmyyyy(e.date)} · {e.title} · <Money value={e.amount} />
       </label>)}
-      <PrimaryButton onClick={() => {
+      <PrimaryButton onClick={async () => {
         const value = parseAmount(amount);
         if (!value || !validDate(date) || !replaces.length) { toast('Укажите сумму, дату и включённые строки'); return; }
         const ids = [...new Set(candidates.filter(e => replaces.includes(e.key)).flatMap(e => e.debtId ? [e.debtId] : []))];
-        useStore.getState().saveSplitDebit({ id: debitId || uid(), date, amount: value, accountId: LIFE_ACCOUNT, debtIds: ids, replacesKeys: replaces });
-        setDebitId(''); setAmount(''); setReplaces([]); toast('Автосписание сохранено');
+        const next = { id: debitBase?.id ?? uid(), date, amount: value, accountId: LIFE_ACCOUNT, debtIds: ids, replacesKeys: replaces };
+        const saved = await commitFinance((state, _, read) => {
+          const current = state.accountBook.splitDebits.find(row => row.id === next.id);
+          if (canonical(current) !== canonical(debitBase)) return 'stale';
+          state.saveSplitDebit(next);
+          return read().accountBook.splitDebits.some(row => row === next) ? 'saved' : 'invalid';
+        });
+        if (!saved) return;
+        if (saved.value !== 'saved') { toast(saved.value === 'stale' ? 'Автосписание изменилось в другом окне. Выберите его снова' : 'Проверьте дату, сумму и строки графика'); return; }
+        setDebitBase(undefined); setAmount(''); setReplaces([]); toast('Автосписание сохранено');
       }}>Сохранить автосписание</PrimaryButton>
     </div>
   </>;

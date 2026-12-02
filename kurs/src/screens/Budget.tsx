@@ -18,7 +18,7 @@ import { bySource } from '../domain/sources';
 import { monthByCategory, weekSummary } from '../domain/summary';
 import type { CategoryId, Expense, Source } from '../domain/types';
 import { useStore } from '../store/store';
-import { toast, useBudgetExpenses, useBudgetOverrides, useToday, useUi } from '../store/ui';
+import { toast, useBudgetExpenses, useBudgetOverrides, useToday, useUi, writeFinance } from '../store/ui';
 
 
 type SourceFilter = 'all' | Source;
@@ -113,11 +113,15 @@ export function Budget() {
     return [...map.entries()];
   }, [filtered]);
   const filteredSum = filtered.reduce((s, e) => s + e.amount, 0);
-  const remove = (e: Expense) => { useStore.getState().removeExpense(e.id); toast(`Удалено: ${e.note || CATEGORY[e.category].short}`); };
+  const remove = async (e: Expense) => {
+    if (!await writeFinance('removeExpense', e.id)) return;
+    toast(useStore.getState().expenses.some(row => row.id === e.id) ? 'Удаление требует сверки' : `Удалено: ${e.note || CATEGORY[e.category].short}`);
+  };
   // та же покупка ещё раз (кофе, проезд) — одним движением
-  const repeat = (e: Expense) => {
-    useStore.getState().addExpenses([{ date: now, amount: e.amount, category: e.category, note: e.note, source: e.source, origin: 'manual', creditCard: e.creditCard, accountId: e.accountId }]);
-    toast(`Записано ещё раз: ${e.note || CATEGORY[e.category].short}`);
+  const repeat = async (e: Expense) => {
+    if (await writeFinance('addExpenses', [{ date: now, amount: e.amount, category: e.category, note: e.note, source: e.source, origin: 'manual', creditCard: e.creditCard, accountId: e.accountId }])) {
+      toast(`Записано ещё раз: ${e.note || CATEGORY[e.category].short}`);
+    }
   };
 
   return (

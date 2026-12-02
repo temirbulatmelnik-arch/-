@@ -12,7 +12,7 @@ import { dayMonth, plural, weekdayFull } from '../domain/dates';
 import { dayBudget, explainDailySpending, type DayBudget } from '../domain/summary';
 import type { Expense } from '../domain/types';
 import { useStore } from '../store/store';
-import { toast, useBudgetExpenses, useBudgetOverrides, useToday, useUi } from '../store/ui';
+import { toast, useBudgetExpenses, useBudgetOverrides, useToday, useUi, writeFinance } from '../store/ui';
 import { useLedger } from './Checkup';
 import { horizonUnverified } from '../domain/financialView';
 import { positionBeforeIncome } from '../domain/coverage';
@@ -67,6 +67,10 @@ export function TodayDetails({ summary }: { summary?: boolean }) {
     ? { text: `На неделю на карте свободно ${lifeAvailable.toLocaleString('ru-RU')} ₽.`, over: false }
     : dayNote(b);
   const edit = (e: Expense) => set({ today: false, add: { edit: e } });
+  const remove = async (e: Expense) => {
+    if (!await writeFinance('removeExpense', e.id)) return;
+    toast(useStore.getState().expenses.some(row => row.id === e.id) ? 'Удаление требует сверки' : `Удалено: ${e.note || CATEGORY[e.category].short}`);
+  };
   const share = b.day > 0 ? Math.min(1, b.spentToday / b.day) : b.spentToday > 0 ? 1 : 0;
   return (
     <div>
@@ -104,12 +108,14 @@ export function TodayDetails({ summary }: { summary?: boolean }) {
                 <motion.div key={e.id} layout layoutDependency={i} initial={{ opacity: 0, y: -8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, height: 0 }} transition={spring}>
                   <Hold preview={<div className="pointer-events-none"><ExpenseRow e={e} /></div>} actions={[
                     { label: 'Изменить', icon: <Pencil size={17} />, onSelect: () => edit(e) },
-                    { label: 'Повторить ещё раз', icon: <Copy size={17} />, onSelect: () => { useStore.getState().addExpenses([{ date: e.date, amount: e.amount, category: e.category, note: e.note, source: e.source, origin: 'manual', creditCard: e.creditCard, accountId: e.accountId }]); toast('Записано ещё раз'); } },
-                    { label: 'Удалить', icon: <Trash2 size={17} />, danger: true, onSelect: () => { useStore.getState().removeExpense(e.id); toast(`Удалено: ${e.note || CATEGORY[e.category].short}`); } },
+                    { label: 'Повторить ещё раз', icon: <Copy size={17} />, onSelect: async () => {
+                      if (await writeFinance('addExpenses', [{ date: e.date, amount: e.amount, category: e.category, note: e.note, source: e.source, origin: 'manual', creditCard: e.creditCard, accountId: e.accountId }])) toast('Записано ещё раз');
+                    } },
+                    { label: 'Удалить', icon: <Trash2 size={17} />, danger: true, onSelect: () => remove(e) },
                   ]}>
                     <SwipeRow rowClass="bg-bg" right={[
                       { label: 'Изменить', icon: <Pencil size={16} />, tone: 'sea', onAction: () => edit(e) },
-                      { label: 'Удалить', icon: <Trash2 size={16} />, tone: 'neg', onAction: () => { useStore.getState().removeExpense(e.id); toast(`Удалено: ${e.note || CATEGORY[e.category].short}`); } },
+                      { label: 'Удалить', icon: <Trash2 size={16} />, tone: 'neg', onAction: () => remove(e) },
                     ]}>
                       <ExpenseRow e={e} onClick={() => edit(e)} />
                     </SwipeRow>

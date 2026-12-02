@@ -149,6 +149,8 @@ export interface ReserveMove {
   kind?: 'available' | 'posted';
   operationIds?: string[];
   excludedIds?: string[];
+  snapshotAmount?: number;
+  capture?: import('./accounts').SnapshotCapture;
   /** перевод между картой и резервом: на сколько изменилась карта (− с карты в резерв) */
   card?: number;
   /** перевод на карту под платежи: ключи событий календаря. Пока платёж не отмечен, эти деньги лежат на карте
@@ -269,8 +271,10 @@ export interface CardBalance {
   /** YYYY-MM-DD: платежи и поступления до этой даты включительно уже учтены в балансе */
   date: string;
   source: 'manual' | 'statement';
-  /** когда введён (ISO) */
+  /** Банковское время в новых записях, исторические локальные сверки хранили здесь время записи. */
   at?: string;
+  capture?: import('./accounts').SnapshotCapture;
+  legacyRecordedAt?: string;
   /** Записи по дату банковского остатка, существовавшие на момент сверки. */
   includedExpenseIds?: string[];
   /** Сверенные деньги, назначение которых ещё требует выписки. */

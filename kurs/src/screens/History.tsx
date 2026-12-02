@@ -7,7 +7,7 @@ import { dayMonth, ddmmyyyy, weekdayFull } from '../domain/dates';
 import { CATEGORIES, CATEGORY } from '../domain/plan';
 import { financialJournal, groupablePaymentMatches } from '../domain/journal';
 import { useStore } from '../store/store';
-import { toast, useToday, useUi } from '../store/ui';
+import { commitFinance, toast, useToday, useUi } from '../store/ui';
 import { Budget } from './Budget';
 import { useLedger } from './Checkup';
 
@@ -114,8 +114,10 @@ export function History() {
               {ddmmyyyy(issue.date)} · {expenseById.get(issue.relatedId)?.note ?? 'Расход'} · <Money value={issue.amount} kopecks />
             </li>)}
           </ul>
-          <SecondaryButton className="w-full" disabled={!uniqueMatches.length} onClick={() => {
-            if (useStore.getState().linkReviewedPayments(uniqueMatches.map(issue => ({ operationId: issue.operationId, expenseId: issue.relatedId })))) {
+          <SecondaryButton className="w-full" disabled={!uniqueMatches.length} onClick={async () => {
+            const saved = await commitFinance(state => state.linkReviewedPayments(uniqueMatches.map(issue => ({ operationId: issue.operationId, expenseId: issue.relatedId }))));
+            if (!saved) return;
+            if (saved.value) {
               toast('Совпадения записаны'); setBatchReview(false);
             } else toast('Список изменился. Проверьте записи снова.');
           }}>Подтверждаю одно списание в каждой паре</SecondaryButton>
@@ -176,9 +178,11 @@ export function History() {
             if (expense) { select(null); set({ add: { edit: expense } }); }
           }}>Изменить расход</SecondaryButton>}
           {reversibleOperation(detail) && detail.origin !== 'bank' && !rowInfo(detail).expense &&
-            <SecondaryButton className="w-full" onClick={() => {
+            <SecondaryButton className="w-full" onClick={async () => {
               if (!confirmVoid) { setConfirmVoid(true); return; }
-              if (useStore.getState().voidOperation(detail.id)) { toast('Подтверждение отменено'); select(null); }
+              const saved = await commitFinance(state => state.voidOperation(detail.id));
+              if (!saved) return;
+              if (saved.value) { toast('Подтверждение отменено'); select(null); }
               else toast('Отмена недоступна. Сначала проверьте связанные записи.');
             }}>{confirmVoid ? 'Да, отменить подтверждение' : 'Отменить подтверждение'}</SecondaryButton>}
         </div>}

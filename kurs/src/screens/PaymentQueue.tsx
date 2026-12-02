@@ -8,7 +8,7 @@ import { fundingBalanceKnown } from '../domain/ledger';
 import { paymentPreparations } from '../domain/funds';
 import { Money, SecondaryButton, Sheet } from '../components/ui';
 import { useStore } from '../store/store';
-import { toast, useCal, useMoscowClock, useUi } from '../store/ui';
+import { commitFinance, toast, useCal, useMoscowClock, useUi } from '../store/ui';
 import { useLedger } from './Checkup';
 
 export function PaymentQueueSheet() {
@@ -105,10 +105,10 @@ function Queue({ reviewDate }: { reviewDate?: string }) {
           return <div key={op.id} className="py-2 text-[13px]">
             <div className="flex justify-between gap-2"><span>{ddmm(op.date)} · {label}</span><Money value={op.amount} kopecks /></div>
             {op.status === 'voided' ? <span className="text-muted">Подтверждение отменено</span> :
-              <button type="button" className="min-h-11 text-sea" onClick={() => {
+              <button type="button" className="min-h-11 text-sea" onClick={async () => {
                 if (!window.confirm('Отменить ошибочное подтверждение в «Курсе»? Банковское движение при этом не изменится.')) return;
-                const ok = useStore.getState().voidOperation(op.id);
-                toast(ok ? 'Подтверждение отменено' : 'Операция уже вошла в банковскую сверку или связана с последующим движением.');
+                const saved = await commitFinance(state => state.voidOperation(op.id));
+                if (saved) toast(saved.value ? 'Подтверждение отменено' : 'Операция уже вошла в банковскую сверку или связана с последующим движением.');
               }}>Исправить подтверждение</button>}
           </div>;
         })}

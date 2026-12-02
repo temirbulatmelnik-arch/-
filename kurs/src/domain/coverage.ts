@@ -1,13 +1,14 @@
 // Покрытие обязательных платежей: хватит ли резерва на кредиты, рассрочку, Сплит, минималки и обязательные платежи.
 // Платежи по долгам гасятся только реальными деньгами (резерв и поступления), кредитка никогда не источник платежа.
 // Регулировать можно только недельные деньги на жизнь: пополнение карты и мост на кредитке.
-import { accountMovement, cents, LIFE_ACCOUNT, RESERVE_ACCOUNT, rubles, type AccountOperation } from './accounts';
-import { activeBridge, bridgeState, type Bridge } from './bridge';
+import { accountMovement, budgetExpenses, cashAccount, cents, EMPTY_BOOK, LIFE_ACCOUNT, RESERVE_ACCOUNT, rubles, weeklyExpenseCents, type AccountOperation } from './accounts';
+import { activeBridge, bridgeState, bridgeWeek, type Bridge } from './bridge';
 import { cashIncomeEvent, eventsBetween, incomeStatus, type CalendarInput, type IncomeStatus } from './calendar';
-import { addDays, daysBetween, ddmm, lastDay, monthKey } from './dates';
+import { addDays, daysBetween, ddmm, lastDay, monthKey, weekStart } from './dates';
 import { RESERVE_BUFFER, weeklyLimit } from './plan';
 import { UNIT_2027, with2027Unit } from './payroll';
 import { paymentPreparations, type HeldPayment } from './funds';
+import type { JournalReview } from './journal';
 import type { Ledger } from './ledger';
 import type { CalEvent, Debt, EventMark, Expense } from './types';
 
@@ -68,6 +69,8 @@ export interface Coverage {
 export interface CashProjection {
   events: CalEvent[];
   prepayments: { date: string; amount: number; releaseKeys: string[]; title: string }[];
+  /** The discretionary view already limits spending by these funded card funds. */
+  excludeFundedWeek?: string;
 }
 
 export interface CoverageInput {
@@ -85,6 +88,10 @@ export interface CoverageInput {
   unresolvedCash?: boolean;
 }
 
+const CASH_REVIEW_REQUIRED = new Set<JournalReview['kind']>([
+  'possible_duplicate', 'snapshot_order', 'snapshot_edit', 'unknown_route', 'journal_integrity',
+]);
+
 /**
  * Вход прогноза — один на всё приложение: календарь (остаток дня), «Хватит ли», «самая тонкая точка» и status.coverage
  * в файле для чата. Резерв — по учёту плюс деньги резерва на карте: поступления, ждущие перевода в резерв, и переводы
@@ -95,7 +102,7 @@ export interface CoverageInput {
 export function coverageInput(s: CalendarInput & { marks: Record<string, EventMark>; expenses: Expense[] }, led: Pick<Ledger, 'reserve' | 'incomeOnCard' | 'heldOnCard'> & Partial<Pick<Ledger, 'card' | 'reserveVerified' | 'cashAccounts' | 'lifeAvailable' | 'heldForPayments' | 'pendingSweepToReserve' | 'reconciliation'>>): CoverageInput {
   return { cal: s, marks: s.marks, reserve: led.reserve + led.incomeOnCard + led.heldOnCard, debts: s.debts, expenses: s.expenses, bridge: s.bridge ?? null,
     reserveEstimate: led.reserve, lifeAvailable: led.lifeAvailable, held: led.heldForPayments, pending: led.pendingSweepToReserve,
-    unresolvedCash: led.reconciliation?.some(issue => issue.kind === 'possible_duplicate' || issue.kind === 'snapshot_order' || issue.kind === 'unknown_route'),
+    unresolvedCash: led.reconciliation?.some(issue => CASH_REVIEW_REQUIRED.has(issue.kind)),
     cash: s.accountBook ? { [LIFE_ACCOUNT]: led.card ?? null, [RESERVE_ACCOUNT]: led.reserveVerified ? led.reserve : null,
       ...Object.fromEntries((led.cashAccounts ?? []).map(a => [a.id, a.expected])) } : undefined };
 }
@@ -217,6 +224,16 @@ export function projectedEvent(e: CalEvent, scenario: Scenario): CalEvent | null
 interface Deduction { accountId: string; amount: number }
 type Projection = ReturnType<typeof run>;
 
+type FundedWeek = Extract<AccountOperation, { type: 'transfer' }> & { eventKey: string };
+
+function fundedWeeks(book: CalendarInput['accountBook'], asOf: string) {
+  const firstWeek = `wk:${weekStart(asOf)}`;
+  return (book?.operations ?? []).filter((op): op is FundedWeek =>
+    op.type === 'transfer' && op.purpose === 'weekly' && op.status === 'confirmed' && op.date <= asOf &&
+    op.accountId === RESERVE_ACCOUNT && op.toAccountId === LIFE_ACCOUNT &&
+    !!op.eventKey?.startsWith('wk:') && op.eventKey >= firstWeek);
+}
+
 function runAccounts(input: CoverageInput, from: string, to: string, scenario: Scenario, deduction?: Deduction, projection?: CashProjection): Projection {
   const balances = new Map(Object.entries(input.cash ?? {}).map(([id, amount]) => [id, amount === null ? null : cents(amount)]));
   let total = [...balances.values()].reduce<number>((sum, value) => sum + (value ?? 0), 0);
@@ -255,8 +272,7 @@ function runAccounts(input: CoverageInput, from: string, to: string, scenario: S
       amount: rubles(Math.abs(delta)), date, accountId, origin: 'manual', status: 'confirmed', fundingSource: 'unknown' };
     move(accountId, accountMovement(operation, accountId));
   };
-  const requireMoney = (id: string | undefined, amount: number, date: string, title: string) => {
-    const available = balanceOn(id);
+  const requireMoney = (id: string | undefined, amount: number, date: string, title: string, available = balanceOn(id)) => {
     if (!accountRisk && (available == null || available < amount)) {
       accountRisk = { accountId: id, date, title, amount: available == null ? null : rubles(amount - available),
         reason: !id ? 'unassigned' : available == null ? 'unverified' : 'insufficient' };
@@ -275,21 +291,28 @@ function runAccounts(input: CoverageInput, from: string, to: string, scenario: S
     projectCash(deduction.accountId, from, -amount);
     push({ date: from, title: 'Досрочное погашение', kind: 'payment', accountId: deduction.accountId }, -amount);
   }
+  const book = input.cal.accountBook;
+  const singleCard = book?.paymentRouting === 'life';
+  const weeklyFunding = new Map(fundedWeeks(book, from).map(op => [op.eventKey, op]));
+  const weeklySpent = new Map<string, number>();
+  if (weeklyFunding.size) for (const expense of budgetExpenses(input.expenses, book ?? EMPTY_BOOK)) {
+    if (cashAccount(expense) !== LIFE_ACCOUNT || expense.date > from) continue;
+    const monday = weekStart(expense.date);
+    weeklySpent.set(monday, (weeklySpent.get(monday) ?? 0) + weeklyExpenseCents(expense));
+  }
+
   const byDate = new Map<string, CalEvent[]>();
   const { extra, minUp } = bridgeEvents(input, from, to, projection?.events);
   for (const event of projection?.events ?? eventsBetween(input.cal, addDays(from, -45), to)) {
-    const weeklyDone = event.kind === 'weekly' && input.cal.accountBook?.operations.some(op => op.status === 'confirmed' && op.type === 'transfer' &&
-      op.purpose === 'weekly' && op.eventKey === event.key);
-    if ((input.marks[event.key]?.done && !weeklyDone) || (event.kind !== 'payment' && event.date < from)) continue;
+    const funded = event.kind === 'weekly' && weeklyFunding.has(event.key);
+    if (!funded && (input.marks[event.key]?.done || (event.kind !== 'payment' && event.date < from))) continue;
     const e = projection ? event : projectedEvent(event, scenario);
     if (!e || e.date > to) continue;
     const date = e.date < from ? from : e.date;
     if (!byDate.has(date)) byDate.set(date, []);
     byDate.get(date)!.push(e);
   }
-  const book = input.cal.accountBook;
   const stress = scenario === 'stress' ? book?.stress : undefined;
-  const singleCard = book?.paymentRouting === 'life';
   const forecastSweep = (id: string, date: string, amount: number) => {
     if (!singleCard || amount <= 0) return;
     const available = balanceOn(LIFE_ACCOUNT);
@@ -323,7 +346,39 @@ function runAccounts(input: CoverageInput, from: string, to: string, scenario: S
     // Утренний автоплатёж должен быть обеспечен до зачислений и плановых переводов этого же дня.
     for (const e of day.filter(x => x.kind !== 'income')) {
       if (e.kind === 'weekly') {
-        const target = cents(weeklyLimit(input.debts, addDays(date, 1), input.cal.weeklyOverrides));
+        const nextMonday = e.key.startsWith('wk:') ? e.key.slice(3) : weekStart(addDays(date, 1));
+        // Сумма отдельного пополнения может быть лишь частью расходов недели.
+        const target = cents(bridgeWeek(input.bridge ?? input.cal.bridge, nextMonday)?.fromReserve ??
+          weeklyLimit(input.debts, nextMonday, input.cal.weeklyOverrides));
+        const funded = weeklyFunding.get(e.key);
+        if (funded) {
+          // Перевод уже учтён в остатках. Незачисленная часть плана ещё требует денег из резерва.
+          const transferred = cents(funded.amount);
+          const assigned = transferred - cents(funded.weeklyExcess ?? 0);
+          const spent = weeklySpent.get(nextMonday) ?? 0;
+          const fundedRemainder = Math.max(0, assigned - spent);
+          // Старое пополнение доводило карту до цели с учётом остатка. Без размеченного переноса
+          // меньшая сумма такого перевода не доказывает, что нужно ещё раз списать разницу из резерва.
+          const reserveRemainder = funded.weeklyCarry == null ? 0 : Math.max(0, target - assigned - Math.max(0, spent - assigned));
+          const cardRemainder = projection?.excludeFundedWeek === e.key ? 0 : fundedRemainder;
+          if (!cardRemainder && !reserveRemainder) continue;
+          const title = 'Необходимые расходы недели';
+          if (cardRemainder) {
+            const physical = balanceOn(LIFE_ACCOUNT);
+            const available = physical == null || weeklyCash == null ? null : Math.max(0, Math.min(physical, weeklyCash));
+            requireMoney(LIFE_ACCOUNT, cardRemainder, date, title, available);
+            const allocated = Math.min(cardRemainder, available ?? 0);
+            projectCash(LIFE_ACCOUNT, date, -allocated);
+            if (weeklyCash != null) weeklyCash -= allocated;
+          }
+          if (reserveRemainder) {
+            requireMoney(RESERVE_ACCOUNT, reserveRemainder, date, title);
+            projectCash(RESERVE_ACCOUNT, date, -reserveRemainder);
+          }
+          const accountId = cardRemainder && reserveRemainder ? undefined : cardRemainder ? LIFE_ACCOUNT : RESERVE_ACCOUNT;
+          push({ date, title, kind: 'weekly', key: e.key, accountId }, -(cardRemainder + reserveRemainder));
+          continue;
+        }
         const existing = singleCard ? 0 : Math.min(target, Math.max(0, weeklyCash === undefined ? balanceOn(LIFE_ACCOUNT) ?? 0 : weeklyCash ?? 0));
         if (weeklyCash != null) weeklyCash -= existing;
         const topUp = target - existing;
@@ -477,17 +532,21 @@ export function coverage(input: CoverageInput, from: string, scenario: Scenario 
   for (const s of steps) {
     const m = monthKey(s.date);
     const r = months.get(m) ?? { month: m, payments: 0, incomes: 0, life: 0, net: 0, min: Infinity, minDate: s.date, minTitle: s.title };
-    if (s.delta > 0) r.incomes += s.delta;
-    else if (s.kind === 'weekly') r.life -= s.delta;
-    else r.payments -= s.delta;
-    r.net += s.delta;
+    const delta = cents(s.delta);
+    if (delta > 0) r.incomes += delta;
+    else if (s.kind === 'weekly') r.life -= delta;
+    else r.payments -= delta;
+    r.net += delta;
     if (s.balance < r.min) { r.min = s.balance; r.minDate = s.date; r.minTitle = s.title; }
     months.set(m, r);
   }
 
   const firstNeg = base.start < 0 ? { balance: base.start, date: from, title: 'Остатки на начало прогноза' } : steps.find(s => s.balance < 0);
   const shortage = firstNeg ? { date: firstNeg.date, title: firstNeg.title, amount: -firstNeg.balance } : null;
-  return { ...base, narrow, months: [...months.values()], shortage, maxShortfall: Math.max(0, -Math.min(base.start, min?.balance ?? base.start)), to, min };
+  const monthly = [...months.values()].map(({ incomes, payments, life, net, ...period }) => ({
+    ...period, incomes: rubles(incomes), payments: rubles(payments), life: rubles(life), net: rubles(net),
+  }));
+  return { ...base, narrow, months: monthly, shortage, maxShortfall: Math.max(0, -Math.min(base.start, min?.balance ?? base.start)), to, min };
 }
 
 /** Сколько можно забрать из свободных денег до первой надёжной выплаты. Платежи в её день идут раньше зачисления. */
@@ -502,12 +561,13 @@ export function positionBeforeIncome(input: CoverageInput, from: string) {
   if (!input.cash || input.cash[LIFE_ACCOUNT] == null || input.cash[RESERVE_ACCOUNT] == null) {
     return { income, until, available: null, shortage: null, accountRisk: null };
   }
+  const weekKey = `wk:${weekStart(from)}`;
   const events = candidates.flatMap(event => {
     if (event.kind === 'income') return [];
     const projected = projectedEvent(event, 'cautious');
     return projected && projected.date <= until ? [projected] : [];
   });
-  const cov = coverage(model, from, 'cautious', until, { events, prepayments: [] });
+  const cov = coverage(model, from, 'cautious', until, { events, prepayments: [], excludeFundedWeek: weekKey });
   const available = cov.shortage || cov.accountRisk?.reason === 'insufficient'
     ? 0 : rubles(Math.max(0, Math.min(cents(cov.start), cents(cov.min?.balance ?? cov.start))));
   return { income, until, available, shortage: cov.shortage, accountRisk: cov.accountRisk };
@@ -641,13 +701,13 @@ export function monthDays(events: CalEvent[], marks: Record<string, EventMark>, 
     const done = list.filter(e => marks[e.key]?.done || e.payroll?.bankConfirmed);
     const documented = list.some(e => e.payroll?.documented && !marks[e.key]?.done && !e.payroll.bankConfirmed);
     const extra = cov.steps.filter(x => x.kind === 'bridge' && x.date === date).map(x => ({ title: x.title, delta: x.delta }));
-    const out = open.filter(e => e.kind !== 'income').reduce((t, e) => t + e.amount, 0) - extra.reduce((t, x) => t + Math.min(0, x.delta), 0);
-    const inc = open.filter(e => e.kind === 'income').reduce((t, e) => t + e.amount, 0);
+    const out = open.filter(e => e.kind !== 'income').reduce((t, e) => t + cents(e.amount), 0) - extra.reduce((t, x) => t + Math.min(0, cents(x.delta)), 0);
+    const inc = open.filter(e => e.kind === 'income').reduce((t, e) => t + cents(e.amount), 0);
     return {
-      date, out, in: inc, sum: inc - out,
+      date, out: rubles(out), in: rubles(inc), sum: rubles(inc - out),
       paid: done.length > 0 && open.length === 0 && !documented,
       ...(documented ? { documented } : {}),
-      paidTotal: done.filter(e => e.kind !== 'income' || cashIncomeEvent(e)).reduce((t, e) => t + (marks[e.key]?.amount ?? e.amount), 0),
+      paidTotal: rubles(done.filter(e => e.kind !== 'income' || cashIncomeEvent(e)).reduce((t, e) => t + cents(marks[e.key]?.amount ?? e.amount), 0)),
       total: level[date],
       past: date < now,
       extra,

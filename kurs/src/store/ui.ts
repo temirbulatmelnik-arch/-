@@ -9,7 +9,9 @@ import { today } from '../domain/dates';
 import { budgetWithCarry, moscowClock, type HeldPayment, type PaymentPreparation } from '../domain/funds';
 import { withPlan } from '../domain/plan';
 import type { CalEvent, CategoryId, Expense, Source } from '../domain/types';
-import { useStore } from './store';
+import { exchangeRevision } from '../domain/exchange';
+import { FinanceRevisionConflict, type FinanceCommand } from './financeStorage';
+import { runFinance, useStore, type Actions, type State } from './store';
 
 export type Tab = 'week' | 'payments' | 'plan' | 'budget';
 export type PlanView = 'debts' | 'checklist' | 'strategy';
@@ -30,6 +32,7 @@ export interface AddPrefill {
 interface Ui {
   tab: Tab;
   add: AddPrefill | null;
+  addFormRevision: number;
   scan: boolean;
   settings: boolean;
   event: CalEvent | null;
@@ -82,6 +85,7 @@ interface Ui {
   /** раскрытая карточка в стопке «Недели»; null — выбрать по обстановке */
   stackOpen: string | null;
   pwaUpdateReady: boolean;
+  pwaUpdateWaiting: boolean;
   toast: string | null;
   /** «Отменить» в сообщении: вернуть как было (5 секунд после записи или отметки) */
   undo: (() => void) | null;
@@ -90,21 +94,61 @@ interface Ui {
 }
 
 export const useUi = create<Ui>()(set => ({
-  tab: 'week', add: null, scan: false, settings: false, event: null, bonus: null, debt: null, reserve: false,
-  paymentQueue: false, week: null, savings: false, sync: false, fixed: false, card: false, loan: false, transfer: null, unlock: false, planView: 'debts', focus: null, settingsFocus: null, inbox: null, checkup: null, hub: false, finance: false, workSheet: false, tour: false, payView: 'month', scenario: 'base', today: false, stackOpen: null, pwaUpdateReady: false, toast: null, undo: null,
+  tab: 'week', add: null, addFormRevision: 0, scan: false, settings: false, event: null, bonus: null, debt: null, reserve: false,
+  paymentQueue: false, week: null, savings: false, sync: false, fixed: false, card: false, loan: false, transfer: null, unlock: false, planView: 'debts', focus: null, settingsFocus: null, inbox: null, checkup: null, hub: false, finance: false, workSheet: false, tour: false, payView: 'month', scenario: 'base', today: false, stackOpen: null, pwaUpdateReady: false, pwaUpdateWaiting: false, toast: null, undo: null,
   // прокрутку каждой вкладки помнит App (useTabScroll)
   setTab: tab => set(s => tab === 'payments' && s.tab !== tab ? { tab, payView: 'month' } : { tab }),
-  set: p => set(p),
+  set: p => set(s => p.add && p.add !== s.add ? { ...p, addFormRevision: s.addFormRevision + 1 } : p),
 }));
 
 export const toast = (text: string, undo?: () => void) => useUi.getState().set({ toast: text, undo: undo ?? null });
 
-/** Сделать действие с данными и показать сообщение с «Отменить»: траты, отметки, долги и резерв вернутся как были */
-export function withUndo(text: string | (() => string), action: () => void) {
-  const s = useStore.getState();
-  const before = { expenses: s.expenses, marks: s.marks, debts: s.debts, reserve: s.reserve, reserveLog: s.reserveLog, accountBook: s.accountBook };
-  action();
-  toast(typeof text === 'function' ? text() : text, () => { useStore.setState(before); toast('Отменено'); });
+export async function commitFinance<T>(action: FinanceCommand<State, T>, policy: 'current' | 'rebase' = 'current') {
+  try { return { value: await runFinance(action, policy) }; }
+  catch (error) {
+    toast(error instanceof FinanceRevisionConflict ? 'Данные изменились в другом окне. Проверьте запись и повторите.' : 'Запись не сохранена. Проверьте хранилище и повторите.');
+    return undefined;
+  }
+}
+
+export async function writeFinance<K extends Exclude<keyof Actions, 'exportData'>>(name: K, ...args: Parameters<Actions[K]>) {
+  const result = await commitFinance(state => {
+    const command = state[name] as (...values: Parameters<Actions[K]>) => boolean | void;
+    return command(...args);
+  }, name === 'addExpenses' ? 'rebase' : 'current');
+  return !!result && result.value !== false;
+}
+
+/** Быстрая отмена записи трат в рамках той же версии журнала. */
+export async function withUndo(text: string | (() => string), action: (state: State) => void, policy: 'current' | 'rebase' = 'current') {
+  const saved = await commitFinance((before, _, read) => {
+    action(before);
+    return { before, after: read() };
+  }, policy);
+  if (!saved || saved.value.before.expenses === saved.value.after.expenses) return false;
+  const { before, after } = saved.value;
+  const revision = exchangeRevision(after);
+  toast(typeof text === 'function' ? text() : text, async () => {
+    const reverted = await commitFinance((current, mutate) => {
+      if (exchangeRevision(current) !== revision || current.wishes.some((wish, index) => wish.id !== after.wishes[index]?.id ||
+          wish.resolved !== after.wishes[index]?.resolved) || current.wishes.length !== after.wishes.length) return false;
+      const originals = new Map(before.expenses.map(expense => [expense.id, expense]));
+      const at = new Date().toISOString();
+      const reversals = after.expenses.flatMap(expense => {
+        const original = originals.get(expense.id);
+        return expense === original ? [] : [{ at, before: expense, after: original }];
+      });
+      const weekCorrections = after.accountBook.weekCorrections;
+      const correctedWeeks = (weekCorrections ?? []).slice(before.accountBook.weekCorrections?.length ?? 0).reverse().map(row =>
+        ({ ...row, at, beforeMinor: row.afterMinor, afterMinor: row.beforeMinor }));
+      mutate({ expenses: before.expenses, wishes: before.wishes, accountBook: { ...before.accountBook,
+        expenseChanges: [...after.accountBook.expenseChanges ?? [], ...reversals],
+        ...(weekCorrections ? { weekCorrections: [...weekCorrections, ...correctedWeeks] } : {}) } });
+      return true;
+    });
+    if (reverted) toast(reverted.value ? 'Отменено' : 'Данные изменились. Проверьте запись в истории');
+  });
+  return true;
 }
 
 /** Сегодняшняя дата; обновляется, когда приложение снова открыли (оно могло висеть в фоне со вчера) */

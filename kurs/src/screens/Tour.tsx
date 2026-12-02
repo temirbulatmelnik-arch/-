@@ -5,9 +5,8 @@ import { Anchor, Gift, MessagesSquare, Plus, Scale, ScanText } from 'lucide-reac
 import { useEffect, useState, type ReactNode } from 'react';
 import { flyTabs } from '../components/Home';
 import { Roll, spring } from '../components/motion';
-import { useStore } from '../store/store';
 import { salute } from '../store/events';
-import { toast, useUi } from '../store/ui';
+import { toast, useUi, writeFinance } from '../store/ui';
 
 export const TOUR_VERSION = 5;
 
@@ -26,17 +25,22 @@ export function Tour() {
   const [dir, setDir] = useState(1);
   useEffect(() => { if (open) setI(0); }, [open]);
   // знакомство закрыто — на «Сегодня» показываем переезд: «Траты» и «Долги» перелетают из нижней панели в плитки
-  const finish = () => {
-    useStore.getState().setSettings({ tourSeen: TOUR_VERSION });
+  const finish = async () => {
+    if (!await writeFinance('setSettings', { tourSeen: TOUR_VERSION })) return false;
     set({ tour: false });
     window.setTimeout(() => {
       if (useUi.getState().tab !== 'week') return;
       flyTabs();
       toast('«Траты» и «Долги» теперь здесь, на «Сегодня»');
     }, 520);
+    return true;
   };
   // дошли до конца — маленький салют: первое знакомство случается один раз
-  const go = (n: number) => { if (n < 0) return; if (n >= SLIDES.length) { finish(); window.setTimeout(() => salute('small'), 350); return; } setDir(n > i ? 1 : -1); setI(n); };
+  const go = (n: number) => {
+    if (n < 0) return;
+    if (n >= SLIDES.length) { void finish().then(done => { if (done) window.setTimeout(() => salute('small'), 350); }); return; }
+    setDir(n > i ? 1 : -1); setI(n);
+  };
   const end = (_: unknown, info: PanInfo) => {
     if (info.offset.x < -60 || info.velocity.x < -400) go(i + 1);
     else if (info.offset.x > 60 || info.velocity.x > 400) go(i - 1);

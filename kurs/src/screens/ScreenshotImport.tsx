@@ -1,6 +1,6 @@
 import { ledger, reserveAnchor } from '../domain/ledger';
 import type { ImageOCR } from '../domain/imageText';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { accountOptions, cashAccount, cents, LIFE_ACCOUNT, RESERVE_ACCOUNT, validAmount, validDate } from '../domain/accounts';
 import { cashIncomeEvent, eventsBetween } from '../domain/calendar';
 import { addDays, ddmm, plural } from '../domain/dates';
@@ -10,8 +10,8 @@ import { CATEGORIES } from '../domain/plan';
 import { merchantName, parseScreenshot, redactBankText, screenshotDuplicate, type ScreenshotKind, type ScreenshotRow } from '../domain/screenshots';
 import type { CategoryId } from '../domain/types';
 import { Field, Money, PrimaryButton, SecondaryButton } from '../components/ui';
-import { uid, useStore } from '../store/store';
-import { toast, useUi } from '../store/ui';
+import { uid, useStore, type State } from '../store/store';
+import { commitFinance, toast, useUi } from '../store/ui';
 
 const kinds: Record<ScreenshotKind, string> = {
   purchase: 'Расход со счёта', credit: 'Покупка по кредитке', debt: 'Платёж по долгу', transfer: 'Перевод между своими счетами',
@@ -23,10 +23,9 @@ type ReviewRow = ScreenshotRow & { originalCategory: CategoryId; eventKey?: stri
 const getEvents = (s: ReturnType<typeof useStore.getState>, date: string) => validDate(date) ?
   eventsBetween(s, addDays(date, -14), addDays(date, 14)) : [];
 
-function bookingError(row: ReviewRow): string | null {
+function bookingError(row: ReviewRow, state: State): string | null {
   if (!validDate(row.date) || row.date > moscowClock().date) return 'Сверьте дату операции.';
   if (row.time && (!/^([01]\d|2[0-3]):[0-5]\d$/.test(row.time) || Date.parse(`${row.date}T${row.time}:00+03:00`) > Date.now())) return 'Сверьте время операции.';
-  const state = useStore.getState();
   const account = row.kind === 'credit' ? row.debtId : row.accountId;
   const accounts = [account, row.kind === 'transfer' ? row.toAccountId : undefined];
   const recent = state.checkups.at(-1);
@@ -44,10 +43,10 @@ function bookingError(row: ReviewRow): string | null {
   return null;
 }
 
-export function recordScreenshot(row: ReviewRow): boolean {
-  const s = useStore.getState();
+export function recordScreenshot(row: ReviewRow, read = useStore.getState): boolean {
+  const s = read();
   const duplicate = screenshotDuplicate(row, s.expenses, s.accountBook, s.marks, getEvents(s, row.date));
-  if (bookingError(row) || duplicate?.exact || (duplicate && !row.force)) return false;
+  if (bookingError(row, s) || duplicate?.exact || (duplicate && !row.force)) return false;
   const amount = row.amount!;
   const date = row.date;
   const at = row.time ? new Date(`${date}T${row.time}:00+03:00`).toISOString() : undefined;
@@ -83,7 +82,7 @@ export function recordScreenshot(row: ReviewRow): boolean {
     const partialId = row.kind === 'debt' && cents(amount) < cents(event.amount) ? uid() : undefined;
     s.markEvent(event, true, amount, undefined, { paidDate: date, accountId: row.accountId, bankAt: at, partialId,
       externalId: row.fingerprint, bankVerified: true });
-    return useStore.getState().accountBook.operations.some(op => op.externalId === row.fingerprint);
+    return read().accountBook.operations.some(op => op.externalId === row.fingerprint);
   }
   if (row.kind === 'debt') return s.saveOperation({ ...base, type: 'debt_payment', debtId: row.debtId });
   if (row.kind === 'incoming') return s.saveOperation({ ...base, type: 'income', pendingSweep: row.accountId !== RESERVE_ACCOUNT, fundingSource: 'own' });
@@ -140,23 +139,32 @@ export function ScreenshotFlow({ images, onBack }: { images: ImageOCR[]; onBack:
 export function ScreenshotReview({ rows, onBack }: { rows: ScreenshotRow[]; onBack: () => void }) {
   const [drafts, setDrafts] = useState<ReviewRow[]>(rows.map(row => ({ ...row, originalCategory: row.category })));
   const [message, show] = useState('');
+  const inFlight = useRef(false);
   const store = useStore();
   const accounts = accountOptions(store.accountBook);
   const [open, expand] = useState<string | null>(null);
   const duplicateFor = (row: ReviewRow) => screenshotDuplicate(row, store.expenses, store.accountBook, store.marks, getEvents(store, row.date));
   const selectable = (row: ReviewRow) => {
     const dup = duplicateFor(row);
-    return !bookingError(row) && (!dup || (!dup.exact && row.force));
+    return !bookingError(row, store) && (!dup || (!dup.exact && row.force));
   };
   const selected = drafts.filter(row => row.selected).length;
   const change = (i: number, patch: Partial<ReviewRow>) => setDrafts(rs => rs.map((r, j) => i === j ? { ...r, selected: false, ...patch } : r));
-  const save = () => {
+  const save = async () => {
+    if (inFlight.current) return;
     const ready = drafts.filter(row => row.selected);
     if (!ready.length) { show('Отметьте проверенные операции.'); return; }
-    const bad = ready.map(bookingError).find(Boolean);
-    if (bad) { show(bad); return; }
-    const added: string[] = [];
-    for (const row of ready) if (recordScreenshot(row)) added.push(row.fingerprint);
+    inFlight.current = true;
+    let committed;
+    try {
+      committed = await commitFinance((state, _set, read) => {
+        const error = ready.map(row => bookingError(row, state)).find(Boolean);
+        return error ? { error } : { added: ready.filter(row => recordScreenshot(row, read)).map(row => row.fingerprint) };
+      });
+    } finally { inFlight.current = false; }
+    if (!committed) return;
+    if (committed.value.error) { show(committed.value.error); return; }
+    const added = committed.value.added ?? [];
     if (added.length < ready.length) {
       setDrafts(rs => rs.map(row => added.includes(row.fingerprint) ? { ...row, selected: false } : row));
       show(`Записано ${added.length} из ${ready.length}. Проверьте совпадения, связанные записи и суммы возвратов.`);
@@ -173,7 +181,7 @@ export function ScreenshotReview({ rows, onBack }: { rows: ScreenshotRow[]; onBa
     </div>
     {drafts.map((row, i) => {
       const duplicate = duplicateFor(row);
-      const errors = bookingError(row);
+      const errors = bookingError(row, store);
       const candidates = getEvents(store, row.date).filter(e => !store.marks[e.key]?.done &&
         (row.kind === 'payroll' ? cashIncomeEvent(e) && !!e.incomeKind && e.incomeKind !== 'other' : e.kind === 'payment' && e.debtId === row.debtId));
       const refunds = (row.kind === 'refund' ? store.expenses : []).filter(e => e.date <= row.date && cents(row.amount ?? 0) <= cents(e.amount)).sort((a, b) =>

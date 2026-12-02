@@ -14,7 +14,7 @@ import type { CalEvent } from '../domain/types';
 import { useLedger } from './Checkup';
 import { ObligationForm } from './ObligationForm';
 import { uid, useStore } from '../store/store';
-import { toast, useToday, useUi } from '../store/ui';
+import { commitFinance, toast, useToday, useUi, writeFinance } from '../store/ui';
 
 const BONUS_KINDS = ['bonusQuarter', 'bonusYear', 'vacation', 'thirteenth'];
 export const isBonus = (e: CalEvent) => cashIncomeEvent(e) && !!e.incomeKind && BONUS_KINDS.includes(e.incomeKind);
@@ -42,7 +42,6 @@ function Body({ e }: { e: CalEvent }) {
   const [partialId] = useState(uid);
   const override = useStore(s => s.overrides[e.key]);
   const debt = useStore(s => (e.debtId ? s.debts.find(d => d.id === e.debtId) : undefined));
-  const { markEvent, setOverride, clearOverride, updateDebt } = useStore.getState();
   const set = useUi(s => s.set);
   const group = eventGroup(e);
   const pay = e.payroll;
@@ -84,20 +83,22 @@ function Body({ e }: { e: CalEvent }) {
   const value = parseAmount(amount) ?? 0;
   const close = () => set({ event: null });
 
-  const done = () => {
+  const done = async () => {
     if (e.kind === 'weekly') {
-      if (useStore.getState().confirmWeeklyTransfer(e.key, value, paidDate, afterSnapshot)) { toast('Пополнение записано'); close(); }
+      const saved = await commitFinance(state => state.confirmWeeklyTransfer(e.key, value, paidDate, afterSnapshot));
+      if (!saved) return;
+      if (saved.value) { toast('Пополнение записано'); close(); }
       else toast('Пополнение уже отмечено или остатки требуют сверки');
       return;
     }
     if (pay?.documented && !bankVerified) return;
     if (e.kind === 'payment' && partial && value >= e.amount) { toast('Для частичного платежа введите меньшую сумму'); return; }
     if (isBonus(e) && !e.nominalDate && e.economicType !== 'loan_disbursement') { set({ event: null, bonus: { event: { ...e, amount: value } } }); return; }
-    markEvent(e, true, value, from, { accountId: account || undefined, bankVerified, budgetScope: paymentScope, partialId: partial ? partialId : undefined, principal: parseAmount(principal) ?? undefined,
+    if (!await writeFinance('markEvent', e, true, value, from, { accountId: account || undefined, bankVerified, budgetScope: paymentScope, partialId: partial ? partialId : undefined, principal: parseAmount(principal) ?? undefined,
       interest: parseAmount(interest) ?? undefined, fee: parseAmount(fee) ?? undefined, paidDate,
       ...(gross || withheld || otherWithheld ? { payrollActual: { gross: parseAmount(gross) ?? undefined,
         tax: parseAmount(withheld) ?? undefined, otherWithheld: parseAmount(otherWithheld) ?? undefined } } : {}),
-    });
+    })) return;
     const state = useStore.getState();
     if (!(partial ? state.accountBook.operations.some(op => op.id === partialId) : state.marks[e.key]?.done)) {
       toast('Проверьте счёт и разбивку платежа');
@@ -107,21 +108,21 @@ function Body({ e }: { e: CalEvent }) {
     close();
   };
 
-  const saveEdit = () => {
+  const saveEdit = async () => {
     if (pay) {
-      const state = useStore.getState();
-      if (!state.work || !validDate(newDate) || !dateSource.trim()) { toast('Укажите дату и подтверждение бухгалтерии'); return; }
-      const changed = state.saveWork({ ...state.work,
+      if (!validDate(newDate) || !dateSource.trim()) { toast('Укажите дату и подтверждение бухгалтерии'); return; }
+      const saved = await commitFinance(state => !!state.work && state.saveWork({ ...state.work,
         payDates: { ...state.work.payDates, [pay.key]: newDate },
         payDateSources: { ...state.work.payDateSources, [pay.key]: dateSource.trim() },
-      });
-      if (!changed) { toast('Дата не сохранена. Проверьте параметры работы.'); return; }
+      }));
+      if (!saved) return;
+      if (!saved.value) { toast('Дата не сохранена. Проверьте параметры работы.'); return; }
       toast('Дата из графика бухгалтерии сохранена');
       close();
       return;
     }
     const a = parseAmount(newAmount);
-    setOverride(e.key, { ...(a != null && a !== e.amount ? { amount: a } : {}), ...(newDate && newDate !== e.date ? { date: newDate } : {}) });
+    if (!await writeFinance('setOverride', e.key, { ...(a != null && a !== e.amount ? { amount: a } : {}), ...(newDate && newDate !== e.date ? { date: newDate } : {}) })) return;
     toast('Сумма и дата обновлены');
     close();
   };
@@ -147,7 +148,7 @@ function Body({ e }: { e: CalEvent }) {
                   max={addDays(e.date, -1)} onChange={x => {
                     const date = x.target.value;
                     if (date && date >= e.date) return;
-                    setOverride(e.key, { prepareOn: date || undefined });
+                    void writeFinance('setOverride', e.key, { prepareOn: date || undefined });
                   }} />
               </label>
             </details>}
@@ -177,7 +178,7 @@ function Body({ e }: { e: CalEvent }) {
           </>}
           {e.dateMode !== 'month' && !mark?.done && actionableEvent(e) && <Row label="Осталось">{relDays(now, e.date)}</Row>}
           {debt && <Row label="Остаток долга"><button type="button" onClick={() => set({ event: null, debt: debt.id })} className="text-sea"><Money value={debt.balance} /></button></Row>}
-          {override && <Row label="Изменено вручную"><button type="button" onClick={() => { clearOverride(e.key); toast('Вернул расчётные сумму и дату'); close(); }} className="text-sea">вернуть расчёт</button></Row>}
+          {override && <Row label="Изменено вручную"><button type="button" onClick={async () => { if (await writeFinance('clearOverride', e.key)) { toast('Вернул расчётные сумму и дату'); close(); } }} className="text-sea">вернуть расчёт</button></Row>}
         </div>
         {e.note && <p className="mt-3 rounded-xl bg-sea/10 px-3 py-2.5 text-[13px] leading-snug">{e.note}</p>}
       </div>
@@ -212,10 +213,14 @@ function Body({ e }: { e: CalEvent }) {
           </p>
           {payment && <div className="card space-y-2 p-3 text-[13px]">
             <p>Уточните источник части платежа, которая была без подготовки.</p>
-            <SecondaryButton onClick={() => { if (useStore.getState().setPaymentFunding(payment.id, 'weekly')) toast('Учтено в недельном бюджете'); }}>Из недельных денег</SecondaryButton>
-            <SecondaryButton onClick={() => { if (useStore.getState().setPaymentFunding(payment.id, 'separate')) toast('Отмечено как отдельная оплата'); }}>Оплачено отдельно</SecondaryButton>
+            <SecondaryButton onClick={async () => { if (await writeFinance('setPaymentFunding', payment.id, 'weekly')) toast('Учтено в недельном бюджете'); }}>Из недельных денег</SecondaryButton>
+            <SecondaryButton onClick={async () => { if (await writeFinance('setPaymentFunding', payment.id, 'separate')) toast('Отмечено как отдельная оплата'); }}>Оплачено отдельно</SecondaryButton>
           </div>}
-          {(e.kind !== 'weekly' || !book.operations.some(op => op.type === 'transfer' && op.purpose === 'weekly' && op.eventKey === e.key)) && <SecondaryButton onClick={() => { markEvent(e, false); if (useStore.getState().marks[e.key]?.done) { toast('Операция уже вошла в сверку или использована'); return; } toast('Отметка снята'); close(); }} className="w-full"><Undo2 size={16} strokeWidth={1.5} /> Снять отметку</SecondaryButton>}
+          {(e.kind !== 'weekly' || !book.operations.some(op => op.type === 'transfer' && op.purpose === 'weekly' && op.eventKey === e.key)) && <SecondaryButton onClick={async () => {
+            if (!await writeFinance('markEvent', e, false)) return;
+            if (useStore.getState().marks[e.key]?.done) { toast('Операция уже вошла в сверку или использована'); return; }
+            toast('Отметка снята'); close();
+          }} className="w-full"><Undo2 size={16} strokeWidth={1.5} /> Снять отметку</SecondaryButton>}
         </>
       ) : editing ? (
         <div className="card space-y-3 p-4">
@@ -225,7 +230,9 @@ function Body({ e }: { e: CalEvent }) {
           </label> : <AmountInput value={newAmount} onChange={setNewAmount} size="md" />}
           <input type="date" value={newDate} onChange={x => setNewDate(x.target.value || e.date)} className="field" aria-label={pay ? 'Дата выплаты' : 'Дата платежа'} />
           {debt && typeof debt.dueDay === 'number' && newDate.slice(8) !== String(debt.dueDay).padStart(2, '0') && (
-            <button type="button" onClick={() => { updateDebt(debt.id, { dueDay: Number(newDate.slice(8)) }); toast(`Теперь ${debt.short} — ${Number(newDate.slice(8))}-го каждый месяц`); }}
+            <button type="button" onClick={async () => {
+              if (await writeFinance('updateDebt', debt.id, { dueDay: Number(newDate.slice(8)) })) toast(`Теперь ${debt.short} — ${Number(newDate.slice(8))}-го каждый месяц`);
+            }}
               className="text-[13px] font-medium text-sea">Сделать {Number(newDate.slice(8))}-е днём платежа каждый месяц</button>
           )}
           <PrimaryButton onClick={saveEdit} tone="ink" disabled={!!pay && !dateSource.trim()}>Сохранить</PrimaryButton>

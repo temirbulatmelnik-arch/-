@@ -6,10 +6,10 @@ import { ddmmyyyy, today } from '../domain/dates';
 import { DEFAULT_PREPARATION_TIME } from '../domain/funds';
 import { downloadFile } from '../domain/ics';
 import { INSTALL_URL } from '../install/platform';
-import { migrationBackupFile, useStore } from '../store/store';
-import { MIGRATION_BACKUP_KEY } from '../store/financeStorage';
+import { migrationBackupFile, useStore, type State } from '../store/store';
+import { digest, MIGRATION_BACKUP_KEY } from '../store/financeStorage';
 import { CATEGORY } from '../domain/plan';
-import { toast, useUi } from '../store/ui';
+import { commitFinance, toast, useUi, writeFinance } from '../store/ui';
 import { disablePaymentPush, enablePaymentPush, paymentPushDiagnostics, pushConfigured, pushEnabled, testPaymentPush } from './paymentPush';
 import { enableBadge, exportCalendar, exportCalendarTest, reminderDiagnostics, updateBadge } from './reminders';
 
@@ -42,29 +42,73 @@ function Section({ title, id, children }: { title: string; id?: string; children
   );
 }
 
+function backupRevision(state: State) {
+  const backup = JSON.parse(state.exportData());
+  delete backup.exportedAt;
+  // A copy can be saved while reviewing a restore.
+  delete backup.settings.lastBackupAt;
+  delete backup.settings.lastReportAt;
+  delete backup.settings.lastIcsAt;
+  return digest(JSON.stringify(backup));
+}
+
 function Body() {
   const s = useStore();
   const st = s.settings;
   const hasMigrationBackup = (() => { try { return localStorage.getItem(MIGRATION_BACKUP_KEY) != null; } catch { return false; } })();
   const pwaUpdateReady = useUi(s => s.pwaUpdateReady);
+  const pwaUpdateWaiting = useUi(s => s.pwaUpdateWaiting);
   const [key, setKey] = useState(st.apiKey);
   const file = useRef<HTMLInputElement>(null);
-  const [pending, setPending] = useState<Record<string, unknown> | null>(null);
-  const [beforeRestore, setBeforeRestore] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ data: Record<string, unknown>; revision: string } | null>(null);
+  const [beforeRestore, setBeforeRestore] = useState<{ data: string; revision: string } | null>(null);
+  const savingRestore = useRef(false);
   const count = (value: unknown) => Array.isArray(value) ? value.length : value && typeof value === 'object' ? Object.keys(value).length : 0;
 
-  const backup = () => {
-    downloadFile(`kurs-${today()}.json`, s.exportData(), 'application/json');
-    s.setSettings({ lastBackupAt: new Date().toISOString() });
-    toast('Сохраните файл в «Файлы» или iCloud Drive');
+  const backup = async () => {
+    downloadFile(`kurs-${today()}.json`, useStore.getState().exportData(), 'application/json');
+    if (await writeFinance('setSettings', { lastBackupAt: new Date().toISOString() })) toast('Сохраните файл в «Файлы» или iCloud Drive');
   };
   const restore = async (f?: File) => {
     if (!f) return;
     try {
       const data = JSON.parse(await f.text());
       if (data?.app !== 'kurs' || !Array.isArray(data.debts) || !Array.isArray(data.expenses)) { toast('Выберите полную резервную копию «Курса»'); return; }
-      setPending(data);
+      setPending({ data, revision: backupRevision(useStore.getState()) });
     } catch { toast('Файл не читается'); }
+  };
+
+  const applyRestore = async () => {
+    if (!pending || savingRestore.current) return;
+    savingRestore.current = true;
+    try {
+      const committed = await commitFinance((state, _set, read) => {
+        const revision = backupRevision(state);
+        if (revision !== pending.revision) return { status: 'stale', revision } as const;
+        const data = state.exportData();
+        if (!state.importData(pending.data)) return { status: 'invalid' } as const;
+        return { status: 'saved', previous: { data, revision: backupRevision(read()) } } as const;
+      });
+      if (!committed) return;
+      if (committed.value.status === 'stale') {
+        setPending({ ...pending, revision: committed.value.revision });
+        toast('Данные изменились. Проверьте обновлённый предпросмотр перед восстановлением.');
+        return;
+      }
+      if (committed.value.status === 'invalid') { toast('Резервная копия несовместима'); return; }
+      setBeforeRestore(committed.value.previous); setPending(null); toast('Копия восстановлена');
+    } finally { savingRestore.current = false; }
+  };
+
+  const undoRestore = async () => {
+    if (!beforeRestore || savingRestore.current) return;
+    savingRestore.current = true;
+    try {
+      const committed = await commitFinance(state => backupRevision(state) === beforeRestore.revision && state.importData(JSON.parse(beforeRestore.data)));
+      if (!committed) return;
+      if (!committed.value) { toast('Текущие данные отличаются от восстановленной копии. Новые записи сохранены.'); return; }
+      setBeforeRestore(null); toast('Восстановление отменено');
+    } finally { savingRestore.current = false; }
   };
 
   return (
@@ -94,7 +138,10 @@ function Body() {
           {[3, 0].map(d => {
             const on = st.remindDays.includes(d);
             return (
-              <button key={d} type="button" onClick={() => s.setSettings({ remindDays: on ? st.remindDays.filter(x => x !== d) : [...st.remindDays, d] })}
+              <button key={d} type="button" onClick={() => void commitFinance(state => {
+                const days = state.settings.remindDays;
+                state.setSettings({ remindDays: on ? days.filter(x => x !== d) : [...new Set([...days, d])] });
+              })}
                 className={`rounded-xl py-2.5 text-[13px] font-medium ${on ? 'bg-sea text-on-sea' : 'bg-surface-2 text-muted'}`}>
                 {d === 0 ? 'в день' : 'за 3 дня'}
               </button>
@@ -102,9 +149,9 @@ function Body() {
           })}
         </div>
         <Field label="Время дополнительных напоминаний">
-          <input type="time" value={st.remindTime} onChange={e => s.setSettings({ remindTime: e.target.value || '10:00' })} className="field" />
+          <input type="time" value={st.remindTime} onChange={e => void writeFinance('setSettings', { remindTime: e.target.value || '10:00' })} className="field" />
         </Field>
-        <Switch checked={st.hideAmounts} onChange={v => s.setSettings({ hideAmounts: v })} label="Скрывать суммы" hint="Календарь покажет напоминания без сумм." />
+        <Switch checked={st.hideAmounts} onChange={v => void writeFinance('setSettings', { hideAmounts: v })} label="Скрывать суммы" hint="Календарь покажет напоминания без сумм." />
         <PrimaryButton onClick={() => exportCalendar()}><BellRing size={18} /> Добавить в календарь iPhone</PrimaryButton>
         <p className="text-[12.5px] leading-snug text-faint">
           Выберите отдельный календарь «Курс». При изменении даты, суммы или оплаты замените старые события новой выгрузкой, чтобы iPhone не напоминал дважды.
@@ -117,8 +164,7 @@ function Body() {
         </details>
         <Switch checked={st.badge} onChange={async v => {
           if (v && !(await enableBadge())) { toast('Разрешите уведомления для «Курса» в Настройках iPhone'); return; }
-          s.setSettings({ badge: v });
-          setTimeout(updateBadge, 0);
+          if (await writeFinance('setSettings', { badge: v })) updateBadge();
         }} label="Цифра на значке" hint="Сколько платежей горит или просрочено. Обновляется, когда открываете приложение." />
       </Section>
 
@@ -126,12 +172,14 @@ function Body() {
         <Field label="Ключ API Anthropic" hint={<>Создаётся на console.anthropic.com → API Keys. Это отдельный платный доступ, не подписка Claude. Хранится только на этом телефоне и не попадает в резервную копию.</>}>
           <div className="flex gap-2">
             <input value={key} onChange={e => setKey(e.target.value)} type="password" placeholder="sk-ant-…" autoCapitalize="off" autoCorrect="off" spellCheck={false} className="field text-[14px]" />
-            <button type="button" onClick={() => { s.setSettings({ apiKey: key.trim() }); toast(key.trim() ? 'Ключ сохранён' : 'Ключ удалён'); }} className="shrink-0 rounded-2xl bg-sea px-4 text-on-sea" aria-label="Сохранить ключ"><KeyRound size={18} /></button>
+            <button type="button" onClick={async () => {
+              if (await writeFinance('setSettings', { apiKey: key.trim() })) toast(key.trim() ? 'Ключ сохранён' : 'Ключ удалён');
+            }} className="shrink-0 rounded-2xl bg-sea px-4 text-on-sea" aria-label="Сохранить ключ"><KeyRound size={18} /></button>
           </div>
         </Field>
         <div className="space-y-1.5">
           {MODELS.map(m => (
-            <button key={m.id} type="button" onClick={() => s.setSettings({ model: m.id })}
+            <button key={m.id} type="button" onClick={() => void writeFinance('setSettings', { model: m.id })}
               className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left ${st.model === m.id ? 'bg-sea/12 ring-1 ring-sea' : 'bg-surface-2'}`}>
               <span><span className="block text-[14px] font-medium">{m.name}</span><span className="block text-[12px] text-muted">{m.note}</span></span>
               {st.model === m.id && <span className="text-[12px] font-medium text-sea">выбрано</span>}
@@ -151,7 +199,7 @@ function Body() {
                   <span className="min-w-0 truncate">{k.replace(/^person:/, '')}{k.startsWith('person:') ? <span className="text-faint"> (человек)</span> : null}</span>
                   <span className="flex shrink-0 items-center gap-3">
                     <span className="text-muted">{rule === 'self' ? 'это я' : rule === 'skip' ? 'пропускать' : CATEGORY[rule].short}</span>
-                    <button type="button" onClick={() => s.remember(k, null)} className="text-[12.5px] font-medium text-neg">Забыть</button>
+                    <button type="button" onClick={() => void writeFinance('remember', k, null)} className="text-[12.5px] font-medium text-neg">Забыть</button>
                   </span>
                 </div>
               ))}
@@ -169,39 +217,34 @@ function Body() {
         {hasMigrationBackup && <SecondaryButton className="w-full" onClick={() => {
           try {
             const backup = migrationBackupFile();
-            if (backup) setPending(JSON.parse(backup));
+            if (backup) setPending({ data: JSON.parse(backup), revision: backupRevision(useStore.getState()) });
           } catch { toast('Копия до обновления не прошла проверку'); }
         }}>Копия до обновления</SecondaryButton>}
         {pending && <div className="space-y-2 rounded-xl bg-surface-2 p-3 text-[13px]">
           <p className="font-medium">Предпросмотр восстановления</p>
           {([['Покупки', 'expenses'], ['Долги', 'debts'], ['Отметки календаря', 'marks'], ['Отметки чек-листа', 'checks'],
             ['Сверки', 'checkups'], ['История резерва', 'reserveLog'], ['История импорта', 'imports']] as const).map(([label, key]) =>
-            <div key={key} className="flex justify-between"><span>{label}</span><span>{count(s[key])} → {count(pending[key])}</span></div>)}
+            <div key={key} className="flex justify-between"><span>{label}</span><span>{count(s[key])} → {count(pending.data[key])}</span></div>)}
           <SecondaryButton className="w-full" onClick={backup}>Скачать копию текущих данных</SecondaryButton>
-          <PrimaryButton onClick={() => {
-            const previous = s.exportData();
-            try {
-              if (!s.importData(pending)) { toast('Резервная копия несовместима'); return; }
-              setBeforeRestore(previous); setPending(null); toast('Копия восстановлена');
-            } catch { toast('Восстановление не удалось'); }
-          }}>Восстановить из файла</PrimaryButton>
+          <PrimaryButton onClick={applyRestore}>Восстановить из файла</PrimaryButton>
           <SecondaryButton className="w-full" onClick={() => setPending(null)}>Отмена</SecondaryButton>
         </div>}
-        {beforeRestore && <SecondaryButton className="w-full" onClick={() => {
-          if (s.importData(JSON.parse(beforeRestore))) { setBeforeRestore(null); toast('Восстановление отменено'); }
-        }}>Отменить последнее восстановление</SecondaryButton>}
+        {beforeRestore && <SecondaryButton className="w-full" onClick={undoRestore}>Отменить последнее восстановление</SecondaryButton>}
         {st.lastBackupAt && <p className="text-[12.5px] text-faint">Последняя копия: {ddmmyyyy(st.lastBackupAt.slice(0, 10))}</p>}
       </Section>
 
       <Section title="Оформление">
-        <Segmented value={st.theme} onChange={v => s.setSettings({ theme: v })} options={[{ id: 'system', label: 'Как в системе' }, { id: 'light', label: 'Светлая' }, { id: 'dark', label: 'Тёмная' }]} />
+        <Segmented value={st.theme} onChange={v => void writeFinance('setSettings', { theme: v })} options={[{ id: 'system', label: 'Как в системе' }, { id: 'light', label: 'Светлая' }, { id: 'dark', label: 'Тёмная' }]} />
       </Section>
 
       <Section title="Приложение">
+        {pwaUpdateWaiting && <p className="text-[13px] text-muted">Обновление готово. Завершите открытые формы, закройте все вкладки «Курса» и приложение в переключателе iPhone. Затем откройте «Курс» снова.</p>}
         {pwaUpdateReady && <PrimaryButton onClick={() => window.location.reload()}>Открыть обновлённую версию</PrimaryButton>}
         <a href={INSTALL_URL} className="flex h-12 items-center justify-center gap-2 rounded-2xl bg-surface-2 text-[15px] font-medium"><Smartphone size={18} /> Установка на iPhone</a>
         <button type="button" onClick={() => useUi.getState().set({ settings: false, tour: true })} className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-surface-2 text-[15px] font-medium">Что где в приложении</button>
-        <button type="button" onClick={() => { if (confirm('Стереть все данные «Курса» на этом телефоне? Сначала сохраните копию.')) { s.reset(); useUi.getState().set({ settings: false }); } }}
+        <button type="button" onClick={async () => {
+          if (confirm('Стереть все данные «Курса» на этом телефоне? Сначала сохраните копию.') && await writeFinance('reset')) useUi.getState().set({ settings: false });
+        }}
           className="w-full py-2 text-[13px] font-medium text-neg">Стереть все данные</button>
         <p className="text-center text-[12px] text-faint">Курс {__APP_VERSION__}</p>
       </Section>

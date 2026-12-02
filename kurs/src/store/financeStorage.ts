@@ -1,8 +1,10 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { deflateSync, inflateSync, strFromU8, strToU8 } from 'fflate';
-import type { PersistStorage, StorageValue } from 'zustand/middleware';
+import { persist, type PersistOptions, type PersistStorage, type StorageValue } from 'zustand/middleware';
+import type { StateCreator, StoreApi } from 'zustand';
 import { expenseOperation, linkedExpenseId, type AccountBook, type AccountOperation } from '../domain/accounts';
 import type { Expense } from '../domain/types';
+import type { createLiveFinance, LiveProfile } from './liveFinance';
 
 export const FINANCE_SCHEMA = 11;
 export const LEGACY_KEY = 'kurs';
@@ -11,7 +13,7 @@ export const PREVIOUS_FINANCE_KEY = 'kurs:journal-v10';
 export const MIGRATION_BACKUP_KEY = 'kurs:before-1.0';
 
 type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem' | 'removeItem'>;
-export type FinanceStorageProblem = 'storage' | 'quota' | 'verification' | 'other-version' | 'changed' | 'archive';
+export type FinanceStorageProblem = 'storage' | 'quota' | 'verification' | 'other-version' | 'changed' | 'archive' | 'legacy-conflict';
 type CompactBook = Omit<AccountBook, 'operations'> & { operations: (AccountOperation | { expenseRef: string })[] };
 type FinancialData = { expenses?: Expense[]; accountBook?: AccountBook };
 type CompactData = Omit<FinancialData, 'accountBook'> & { accountBook?: CompactBook };
@@ -20,6 +22,7 @@ const subscribers = new Set<() => void>();
 let problem: FinanceStorageProblem | null = null;
 export const migrationProblem = () => problem;
 export const reportFinanceArchiveProblem = () => updateProblem('archive');
+export const reportFinanceStorageUnavailable = () => updateProblem('storage');
 export function subscribeMigration(listener: () => void) {
   subscribers.add(listener);
   return () => { subscribers.delete(listener); };
@@ -159,7 +162,8 @@ export function readMigrationBackup(storage: Storage, allowChangedPrior = false)
 
 export function createFinanceStorage<T extends WithSnapshots>(getStorage: () => Storage,
   prepare: (state: unknown, version: number) => T, verify: (before: T, after: T) => boolean, normalize: (state: T) => T = state => state,
-): PersistStorage<T> {
+  report = updateProblem,
+): PersistStorage<T, boolean> {
   let activeRaw: string | null = null;
   let sourceRaw: string | null = null;
   let previousRaw: string | null = null;
@@ -170,7 +174,7 @@ export function createFinanceStorage<T extends WithSnapshots>(getStorage: () => 
 
   const fail = (reason: FinanceStorageProblem): never => {
     blocked = true;
-    updateProblem(reason);
+    report(reason);
     throw new Error('finance storage unavailable');
   };
   const archive = (state: T): Archive => {
@@ -207,8 +211,8 @@ export function createFinanceStorage<T extends WithSnapshots>(getStorage: () => 
           compactActive = row.encoding === 'deflate';
           if (row.legacyChecksum !== sourceChecksum || (row.previousChecksum ?? null) !== previousChecksum) {
             blocked = true;
-            updateProblem('changed');
-          } else updateProblem(null);
+            report('changed');
+          } else report(null);
           return { version: FINANCE_SCHEMA, state };
         } catch {
           if (blocked) throw new Error('finance storage unavailable');
@@ -228,14 +232,14 @@ export function createFinanceStorage<T extends WithSnapshots>(getStorage: () => 
           if (storage.getItem(LEGACY_KEY) !== original || storage.getItem(PREVIOUS_FINANCE_KEY) !== previousRaw ||
               storage.getItem(FINANCE_KEY) !== null) fail('changed');
           try { writeActive(storage, candidate); } catch (error) { failWrite(error); }
-          updateProblem(null);
+          report(null);
           return { version: FINANCE_SCHEMA, state: after };
         } catch {
           if (blocked) throw new Error('finance storage unavailable');
           fail('verification');
         }
       }
-      if (!original) { updateProblem(null); return null; }
+      if (!original) { report(null); return null; }
 
       let legacy: StorageValue<unknown>;
       let prepared: T;
@@ -292,24 +296,170 @@ export function createFinanceStorage<T extends WithSnapshots>(getStorage: () => 
           failWrite(retryError);
         }
       }
-      updateProblem(null);
+      report(null);
       return { version: FINANCE_SCHEMA, state: prepared };
     },
     setItem(_key, value) {
-      if (blocked) return;
-      const storage = storageOrFail();
-      if (storage.getItem(LEGACY_KEY) !== sourceRaw || storage.getItem(PREVIOUS_FINANCE_KEY) !== previousRaw || (storage.getItem(FINANCE_KEY) ?? null) !== activeRaw) {
-        blocked = true;
-        updateProblem('changed');
-        return;
-      }
+      if (blocked) return false;
       try {
-        writeActive(storage, archive(value.state));
-      } catch (error) { failWrite(error); }
+        const storage = storageOrFail();
+        const record = archive(value.state);
+        if (storage.getItem(LEGACY_KEY) !== sourceRaw || storage.getItem(PREVIOUS_FINANCE_KEY) !== previousRaw || storage.getItem(FINANCE_KEY) !== activeRaw) {
+          blocked = true;
+          report('changed');
+          return false;
+        }
+        writeActive(storage, record);
+      } catch (error) {
+        if (blocked) throw error;
+        failWrite(error);
+      }
+      return true;
     },
     removeItem() {
       storageOrFail().removeItem(FINANCE_KEY);
       activeRaw = null;
+      return true;
     },
   };
+}
+
+type FinancePersistOptions<S, D> = Pick<PersistOptions<S, D, boolean>, 'name' | 'version' | 'skipHydration' | 'storage' | 'merge'> & {
+  partialize: (state: S) => D;
+};
+
+export class FinanceRevisionConflict extends Error {}
+
+export type FinanceCommand<S, T> = (state: S, mutate: StoreApi<S>['setState'], read: () => S) => T;
+
+export interface FinanceRuntime<S> {
+  load?: () => Promise<void>;
+  draft?: () => S | undefined;
+  execute?: <T>(action: FinanceCommand<S, T>, policy: 'current' | 'rebase') => Promise<T>;
+}
+
+interface LiveOptions<S, D> {
+  database: ReturnType<typeof createLiveFinance>;
+  runtime: FinanceRuntime<S>;
+  legacy: () => string;
+  seed: () => D | null;
+  changed: () => void;
+}
+
+/** Verified read of the older keys using an overlay, so migration never writes to or deletes its source. */
+export function readLegacyFinance<T extends WithSnapshots>(source: Storage, prepare: (data: unknown, version: number) => T,
+  verify: (before: T, after: T) => boolean, normalize: (state: T) => T, allowChanged = false) {
+  const values = new Map<string, string | null>();
+  let localProblem: FinanceStorageProblem | null = null;
+  const storage = createFinanceStorage(() => ({
+    getItem: key => values.has(key) ? values.get(key)! : source.getItem(key),
+    setItem: (key, value) => { values.set(key, value); },
+    removeItem: key => { values.set(key, null); },
+  }), prepare, verify, normalize, issue => { localProblem = issue; });
+  const result = storage.getItem(FINANCE_KEY) as StorageValue<T> | null;
+  if (localProblem && (!allowChanged || localProblem !== 'changed') || result && typeof result.state !== 'object') {
+    throw new Error('legacy finance profile failed verification');
+  }
+  return result?.state ?? null;
+}
+
+function encodeLive(state: WithSnapshots) {
+  const payload = packFinanceState(state);
+  return JSON.stringify({ payload, checksum: digest(payload), version: FINANCE_SCHEMA });
+}
+
+function decodeLive<D extends WithSnapshots>(raw: string) {
+  const record = JSON.parse(raw) as Archive;
+  if (record.version !== FINANCE_SCHEMA) throw new Error('unsupported live finance schema');
+  return unpackFinanceState<D>(checkedPayload(record));
+}
+
+/** Zustand hydrates the verified profile. Every command saves before exposing a new state to subscribers. */
+export function persistFinance<S extends object, D extends WithSnapshots>(initialize: StateCreator<S>, options: FinancePersistOptions<S, D>, live?: LiveOptions<S, D>) {
+  const { storage } = options;
+  if (!storage) return persist(initialize, options);
+  // Hydration uses its own verified migration writes. Zustand's post-publish write is redundant.
+  const readOptions = { ...options, storage: { ...storage, setItem: () => true } };
+  return persist<S, [], [], D>((publish, read, api) => {
+    let draft: S | undefined;
+    let openedRevision: number | undefined;
+    const merge = (archive: string | null) => {
+      const current = read();
+      if (!archive) return current;
+      const state = decodeLive<D>(archive);
+      return options.merge ? options.merge(state, current) : { ...current, ...state };
+    };
+    const install = (record: LiveProfile) => {
+      if (openedRevision !== undefined && openedRevision >= record.revision) return;
+      const next = merge(record.archive);
+      openedRevision = record.revision;
+      if (next !== read()) publish(next, true);
+    };
+    const failure = (error: unknown) => {
+      if (!migrationProblem()) updateProblem(isQuotaError(error) ? 'quota' : 'storage');
+      throw error;
+    };
+    const commit = (change: S | Partial<S> | ((state: S) => S | Partial<S>), replace?: boolean) => {
+      if (live && !draft) throw new Error('finance command requires a transaction');
+      const before = draft ?? read();
+      const patch = typeof change === 'function' ? (change as (state: S) => S | Partial<S>)(before) : change;
+      if (patch === before || (!replace && Object.keys(patch).every(key => Object.is(patch[key as keyof S], before[key as keyof S])))) return;
+      const next = replace ? patch as S : { ...before, ...patch };
+      if (draft) { draft = next; return; }
+      if (!storage.setItem(options.name, { state: options.partialize(next), version: options.version })) {
+        throw new Error('finance storage unavailable');
+      }
+      publish(next, true);
+    };
+    api.setState = commit;
+    if (live) {
+      live.runtime.draft = () => draft;
+      live.runtime.load = async () => {
+        try {
+          const record = await live.database.transact(before => {
+            if (before) return { result: before };
+            const legacy = live.legacy();
+            const source = live.seed();
+            if (legacy !== live.legacy()) throw new FinanceRevisionConflict();
+            const initial = { legacy, revision: 0, archive: source ? encodeLive(source) : null };
+            return { result: initial, save: initial };
+          });
+          install(record);
+          updateProblem(record.legacy === live.legacy() ? null : 'legacy-conflict');
+        } catch (error) { failure(error); }
+      };
+      live.runtime.execute = async <T>(action: FinanceCommand<S, T>, policy: 'current' | 'rebase') => {
+        const expected = openedRevision;
+        type Outcome = { record: LiveProfile; kind: 'legacy' | 'conflict' } | { record: LiveProfile; kind: 'ok'; value: T; wrote: boolean };
+        let outcome: Outcome;
+        try {
+          outcome = await live.database.transact<Outcome>(before => {
+            if (!before || expected === undefined) throw new Error('active finance profile is unavailable');
+            if (before.legacy !== live.legacy()) return { result: { record: before, kind: 'legacy' } as const };
+            if (policy === 'current' && before.revision !== expected) return { result: { record: before, kind: 'conflict' } as const };
+            const prior = before.revision === openedRevision ? read() : merge(before.archive);
+            draft = prior;
+            try {
+              const value = action(prior, commit as StoreApi<S>['setState'], () => draft ?? read());
+              if (value && typeof value === 'object' && 'then' in value) throw new Error('finance command must be synchronous');
+              if (draft === prior) return { result: { record: before, kind: 'ok', value, wrote: false } as const };
+              const archive = encodeLive(options.partialize(draft));
+              if (before.legacy !== live.legacy()) return { result: { record: before, kind: 'legacy' } as const };
+              const record = { ...before, revision: before.revision + 1, archive };
+              return { result: { record, kind: 'ok', value, wrote: true } as const, save: record };
+            } finally { draft = undefined; }
+          });
+        } catch (error) { return failure(error); }
+        install(outcome.record);
+        try { if (outcome.kind === 'legacy' || outcome.record.legacy !== live.legacy()) updateProblem('legacy-conflict'); }
+        catch { updateProblem('storage'); }
+        if (outcome.kind !== 'ok') throw new FinanceRevisionConflict();
+        if (outcome.wrote) {
+          try { live.changed(); } catch { /* Reload and revision checks still work without broadcasting. */ }
+        }
+        return outcome.value;
+      };
+    }
+    return initialize(commit, () => draft ?? read(), api);
+  }, readOptions);
 }

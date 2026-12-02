@@ -6,9 +6,11 @@ import { addMonths, ddmm, monthIn, monthKey, monthsBetween } from '../domain/dat
 import { parseAmount, rub } from '../domain/money';
 import { nextBonusMonth, RESERVE_BUFFER, shortfallFor } from '../domain/plan';
 import { useLedger } from './Checkup';
+import { SnapshotReview } from '../components/SnapshotReview';
 import { accountMovement, RESERVE_ACCOUNT, rubles } from '../domain/accounts';
 import { useStore } from '../store/store';
-import { toast, useToday, useUi } from '../store/ui';
+import { commitFinance, toast, useToday, useUi, writeFinance } from '../store/ui';
+import { exchangeRevision } from '../domain/exchange';
 
 export function ReserveSheet() {
   const open = useUi(s => s.reserve);
@@ -24,7 +26,7 @@ type Mode = 'out' | 'in' | 'set';
 
 function Body() {
   const now = useToday();
-  const [log, debts, moveReserve, setReserve, operations] = useStore(useShallow(s => [s.reserveLog, s.debts, s.moveReserve, s.setReserve, s.accountBook.operations]));
+  const [log, debts, operations] = useStore(useShallow(s => [s.reserveLog, s.debts, s.accountBook.operations]));
   const led = useLedger();
   const { reserve } = led;
   const recent = [...log, ...operations.filter(op => op.status === 'confirmed' && op.date <= now &&
@@ -34,6 +36,7 @@ function Body() {
         ? 'Перевод полученного дохода' : op.type === 'transfer' && op.purpose === 'return' ? 'Возврат остатка' : op.note ?? 'Банковская операция',
     }))].sort((a, b) => (b.at ?? b.date).localeCompare(a.at ?? a.date)).slice(0, 30);
   const [mode, setMode] = useState<Mode>('out');
+  const [snapshotRevision, setSnapshotRevision] = useState(() => exchangeRevision(useStore.getState()));
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
   const value = parseAmount(amount) ?? 0;
@@ -44,9 +47,17 @@ function Body() {
   // резерв должен держать подушку и нехватку за оставшиеся месяцы до премии (текущий месяц тоже ещё не прожит)
   const need = RESERVE_BUFFER + [month, ...months].reduce((s, m) => s + shortfallFor(m, debts), 0);
 
-  const apply = () => {
-    if (mode === 'set') setReserve(value, note.trim() || 'Сверка с банком');
-    else moveReserve(mode === 'in' ? value : -value, note.trim() || (mode === 'in' ? 'Пополнение' : 'Нехватка зарплаты'));
+  const apply = async () => {
+    if (mode === 'set') {
+      const saved = await commitFinance(state => {
+        if (exchangeRevision(state) !== snapshotRevision) return false;
+        state.setReserve(value, note.trim() || 'Сверка с банком');
+        return true;
+      });
+      if (!saved) return;
+      if (!saved.value) { toast('Данные изменились. Откройте сверку заново и проверьте остаток'); return; }
+      setSnapshotRevision(exchangeRevision(useStore.getState()));
+    } else if (!await writeFinance('moveReserve', mode === 'in' ? value : -value, note.trim() || (mode === 'in' ? 'Пополнение' : 'Нехватка зарплаты'))) return;
     toast('Резерв обновлён');
     setAmount(''); setNote('');
   };
@@ -55,9 +66,9 @@ function Body() {
     <div className="space-y-4 pt-1">
       <div className="card p-5">
         <div className="text-[13px] font-medium text-muted">Сейчас</div>
-        <Money value={reserve} kopecks className="figure mt-1 block text-[40px] leading-none" />
+        <Money value={reserve} kopecks approx={!led.reserveVerified || led.reconciliation.some(issue => issue.accountId === RESERVE_ACCOUNT && issue.kind === 'snapshot_order')} className="figure mt-1 block text-[40px] leading-none" />
         {led.reservePosted != null && led.reservePosted !== reserve && <p className="text-[13px] text-muted">Проведённый остаток <Money value={led.reservePosted} kopecks /></p>}
-        {log.filter(row => row.abs).at(-1) && <p className="mt-1 text-[13px] text-muted">Последняя сверка · {ddmm(log.filter(row => row.abs).at(-1)!.date)}</p>}
+        {led.reserveFrom && <p className="mt-1 text-[13px] text-muted">Последняя сверка · {ddmm(led.reserveFrom.date)} · <Money value={led.reserveFrom.amount} kopecks /></p>}
         {led.reconciliation.some(issue => issue.accountId === RESERVE_ACCOUNT) && <p className="mt-1 text-[13px] text-warn">У части операций резерва требуется сверка даты или источника.</p>}
         <p className={`mt-2 text-[13.5px] leading-snug ${reserve < need ? 'text-warn' : 'text-muted'}`}>
           До премии {monthIn(next)} резерв должен держать ≈ {rub(need)}: {rub(RESERVE_BUFFER)} на непредвиденное и нехватку зарплаты за {[month, ...months].length} мес.
@@ -65,8 +76,15 @@ function Body() {
         </p>
       </div>
 
+      <SnapshotReview ledger={led} accountId={RESERVE_ACCOUNT} />
       <div className="card space-y-3 p-4">
-        <Segmented<Mode> value={mode} onChange={setMode} options={[{ id: 'out', label: 'Взял' }, { id: 'in', label: 'Положил' }, { id: 'set', label: 'Сверить' }]} />
+        <Segmented<Mode> value={mode} onChange={next => {
+          if (next === 'set') {
+            setSnapshotRevision(exchangeRevision(useStore.getState()));
+            setAmount('');
+          }
+          setMode(next);
+        }} options={[{ id: 'out', label: 'Взял' }, { id: 'in', label: 'Положил' }, { id: 'set', label: 'Сверить' }]} />
         <Field label={mode === 'set' ? 'Баланс в приложении банка' : 'Сумма'} hint={mode === 'out' ? 'Только нехватка по плану, здоровье и срочное.' : mode === 'set' ? 'Или загрузите скриншот накопительного счёта.' : undefined}>
           <input value={amount} onChange={e => setAmount(e.target.value)} inputMode="decimal" placeholder="0" className="field text-[18px] font-medium" />
         </Field>

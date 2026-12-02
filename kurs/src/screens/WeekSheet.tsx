@@ -11,7 +11,7 @@ import { CATEGORY } from '../domain/plan';
 import { bridgeWeek } from '../domain/bridge';
 import { weekReport } from '../domain/weekly';
 import { useStore } from '../store/store';
-import { toast, useBudgetExpenses, useBudgetOverrides, useMoscowClock, useUi } from '../store/ui';
+import { commitFinance, toast, useBudgetExpenses, useBudgetOverrides, useMoscowClock, useUi, writeFinance } from '../store/ui';
 
 export function WeekSheet() {
   const monday = useUi(s => s.week);
@@ -27,7 +27,7 @@ export function WeekSheet() {
 
 function Body({ monday }: { monday: string }) {
   const expenses = useBudgetExpenses();
-  const [debts, closure, closeWeek, reopenWeek, bridge, alreadyFunded] = useStore(useShallow(s => [s.debts, s.closures[monday], s.closeWeek, s.reopenWeek, s.bridge, s.marks[`wk:${addDays(monday, 7)}`]?.done] as const));
+  const [debts, closure, bridge, alreadyFunded] = useStore(useShallow(s => [s.debts, s.closures[monday], s.bridge, s.marks[`wk:${addDays(monday, 7)}`]?.done] as const));
   const overrides = useBudgetOverrides();
   const set = useUi(s => s.set);
   const r = useMemo(() => weekReport(expenses, debts, overrides, monday, bridge), [expenses, debts, overrides, monday, bridge]);
@@ -45,13 +45,19 @@ function Body({ monday }: { monday: string }) {
   const budget = Math.max(1, r.limit);
   const list = useMemo(() => expenses.filter(e => e.date >= monday && e.date <= r.sunday).sort((a, b) => b.date.localeCompare(a.date)), [expenses, monday, r.sunday]);
 
-  const close = (topUp: number) => {
+  const close = async (topUp: number) => {
     if (!canClose) return;
-    if (topUp > 0 && !useStore.getState().confirmWeeklyTransfer(`wk:${addDays(monday, 7)}`, topUp, clock.date, afterSnapshot)) {
+    const saved = await commitFinance(state => {
+      if (state.closures[monday]) return false;
+      if (topUp > 0 && !state.confirmWeeklyTransfer(`wk:${addDays(monday, 7)}`, topUp, clock.date, afterSnapshot)) return false;
+      state.closeWeek({ monday, limit: r.limit, spent: r.spent, left: r.left, transferred: 0 });
+      return true;
+    });
+    if (!saved) return;
+    if (!saved.value) {
       toast('Пополнение уже отмечено или остатки требуют сверки');
       return;
     }
-    closeWeek({ monday, limit: r.limit, spent: r.spent, left: r.left, transferred: 0 });
     toast(topUp > 0 ? 'Неделя закрыта, карта жизни долита' : 'Неделя закрыта');
     set({ week: null });
   };
@@ -98,7 +104,10 @@ function Body({ monday }: { monday: string }) {
           <p className="rounded-2xl bg-pos/10 px-4 py-3 text-[14px] text-pos">
             Неделя закрыта{closure.topUp ? <>, из резерва долито <Money value={closure.topUp} /></> : closure.transferred > 0 ? <>, в копилку <Money value={closure.transferred} /></> : ''}.
           </p>
-          <SecondaryButton onClick={() => reopenWeek(monday)} className="w-full"><Undo2 size={16} strokeWidth={1.5} /> Открыть заново</SecondaryButton>
+          {r.spent !== closure.spent && <p className="card p-3 text-[13px] text-muted">
+            После закрытия расходы уточнены на <Money value={r.spent - closure.spent} sign kopecks />. Исходная сумма при закрытии <Money value={closure.spent} kopecks />.
+          </p>}
+          <SecondaryButton onClick={() => writeFinance('reopenWeek', monday)} className="w-full"><Undo2 size={16} strokeWidth={1.5} /> Открыть заново</SecondaryButton>
         </>
       ) : (canClose || inspect) ? (
         <div className="card space-y-2 p-4">

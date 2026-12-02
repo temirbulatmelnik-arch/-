@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { EMPTY_BOOK } from './accounts';
-import { coverage, safePrepayment, type CoverageInput } from './coverage';
-import type { CalEvent } from './types';
+import { EMPTY_BOOK, type AccountOperation } from './accounts';
+import { coverage, coverageInput, COVERAGE_SCENARIOS, positionBeforeIncome, safePrepayment, type CoverageInput } from './coverage';
+import type { CalEvent, Expense } from './types';
 
 const date = '2026-11-23';
 const payment: CalEvent = { key: 'bill', title: 'Автоплатёж', kind: 'payment', date: '2026-11-24', dateMode: 'exact', amount: 8000, accountId: 'debit' };
@@ -105,4 +105,130 @@ it('budgets an unconfirmed supplement under one payment key, without an extra di
   state.marks[regular.key] = { done: true, at: payment.date + 'T06:00:00Z', paidDate: payment.date, amount: 9200 };
   state.cal.marks = state.marks;
   expect(run('cautious').paymentFunding).toEqual([]);
+});
+
+describe('недельное финансирование в прогнозе', () => {
+  const sunday = '2026-12-06';
+  const monday = '2026-12-07';
+  const transfer: AccountOperation = {
+    id: 'week-funding', eventKey: `wk:${monday}`, type: 'transfer', purpose: 'weekly',
+    date: sunday, accountId: 'reserve', toAccountId: 'life', origin: 'manual',
+    amount: 9000, status: 'confirmed', fundingSource: 'own', weeklyCarry: 1000,
+  };
+
+  function funds(confirmed: boolean, cash = confirmed ? { reserve: 1000, life: 10000 } : { reserve: 10000, life: 1000 }) {
+    const state = input([], cash);
+    state.lifeAvailable = cash.life;
+    state.cal.weeklyOverrides = [{ from: monday, to: '2026-12-13', amount: 9000 }];
+    state.cal.accountBook = { ...EMPTY_BOOK, paymentRouting: 'life', operations: confirmed ? [transfer] : [] };
+    if (confirmed) state.marks[transfer.eventKey!] = { done: true, amount: transfer.amount, at: `${sunday}T17:00:00Z`, paidDate: sunday };
+    return state;
+  }
+
+  it.each(COVERAGE_SCENARIOS)('сохраняет покрытие после фактического внутреннего перевода (%s)', scenario => {
+    const pending = coverage(funds(false), sunday, scenario, sunday);
+    const booked = coverage(funds(true), sunday, scenario, sunday);
+    expect(pending.start).toBe(11000);
+    expect(booked.start).toBe(11000);
+    expect(booked.accountRisk).toBeNull();
+    expect(pending.accountByDay?.[sunday]).toEqual({ reserve: 1000, life: 1000 });
+    expect(booked.accountByDay?.[sunday]).toEqual({ reserve: 1000, life: 1000 });
+    expect(booked.byDay[sunday]).toBe(2000);
+    expect(booked.transferFunding).toEqual([]);
+    expect(booked.steps).toMatchObject([{ kind: 'weekly', accountId: 'life', delta: -9000 }]);
+  });
+
+  it('после перехода недели вычитает только ещё не понесённые недельные расходы', () => {
+    const wednesday = '2026-12-09';
+    const state = funds(true, { reserve: 1000, life: 7500 });
+    const spend: Expense = { id: 'purchase', amount: 2500, category: 'groceries', source: 'life', date: monday, createdAt: '' };
+    state.expenses = [spend];
+    const forecast = coverage(state, wednesday, 'cautious', wednesday);
+    expect(forecast.start).toBe(8500);
+    expect(forecast.accountByDay?.[wednesday]).toEqual({ reserve: 1000, life: 1000 });
+    expect(forecast.byDay[wednesday]).toBe(2000);
+    expect(forecast.steps).toMatchObject([{ kind: 'weekly', accountId: 'life', delta: -6500 }]);
+  });
+
+  it('не финансирует расходы недели из денег на карте, выделенных под обязательство', () => {
+    const state = funds(true);
+    state.lifeAvailable = 8500;
+    state.held = [{ key: 'bill', accountId: 'life', date: sunday, amount: 1500 }];
+    const forecast = coverage(state, monday, 'cautious', monday);
+    expect(forecast.accountRisk).toMatchObject({ accountId: 'life', amount: 500, reason: 'insufficient' });
+    expect(forecast.accountByDay?.[monday]).toEqual({ reserve: 1000, life: 1500 });
+  });
+
+  it('не относит лишнюю нераспределённую часть пополнения к расходам недели', () => {
+    const state = funds(true, { reserve: 0, life: 11000 });
+    state.lifeAvailable = 10000;
+    state.cal.accountBook!.operations = [{ ...transfer, amount: 10000, weeklyExcess: 1000 }];
+    const forecast = coverage(state, monday, 'base', monday);
+    expect(forecast.steps).toMatchObject([{ kind: 'weekly', accountId: 'life', delta: -9000 }]);
+    expect(forecast.accountByDay?.[monday]).toEqual({ reserve: 0, life: 2000 });
+  });
+
+  it('в неделе моста планирует только утверждённую сумму из резерва', () => {
+    const state = funds(false);
+    state.bridge = { card: 'bridge-card', cap: 3000, weeks: [{ monday, fromCredit: 3000, fromReserve: 6000 }] };
+    state.cal.bridge = state.bridge;
+    const forecast = coverage(state, sunday, 'base', sunday);
+    expect(forecast.steps).toMatchObject([{ kind: 'weekly', accountId: 'reserve', delta: -6000 }]);
+    expect(forecast.accountByDay?.[sunday]).toEqual({ reserve: 4000, life: 1000 });
+  });
+
+  it('раздельные даты пополнения не уменьшают общие расходы на будущую неделю', () => {
+    const state = funds(false);
+    state.cal.overrides = { [transfer.eventKey!]: { amount: 6000 } };
+    state.cal.oneOff = [{ ...payment, key: 'late-week-funding', date: '2026-12-11',
+      amount: 3000, projection: 'internal_transfer' }];
+    const forecast = coverage(state, sunday, 'base', '2026-12-11');
+    expect(forecast.steps).toHaveLength(1);
+    expect(forecast.steps[0]).toMatchObject({ kind: 'weekly', accountId: 'reserve', delta: -9000 });
+    expect(forecast.byDay['2026-12-11']).toBe(2000);
+  });
+
+  it('отделяет позднее подтверждение от плана и не считает прошлые покупки дважды', () => {
+    const tuesday = '2026-12-08';
+    const state = funds(true, { reserve: 1000, life: 8700 });
+    state.cal.accountBook!.operations = [{ ...transfer, date: tuesday }];
+    state.marks[transfer.eventKey!] = { ...state.marks[transfer.eventKey!], paidDate: tuesday };
+    state.expenses = [{ id: 'early-shop', amount: 1300, category: 'groceries', source: 'life', date: monday, createdAt: '' }];
+    const forecast = coverage(state, tuesday, 'base', tuesday);
+    expect(forecast.start).toBe(9700);
+    expect(forecast.steps).toMatchObject([{ kind: 'weekly', accountId: 'life', delta: -7700 }]);
+    expect(forecast.accountByDay?.[tuesday]).toEqual({ reserve: 1000, life: 1000 });
+  });
+
+  it('не вычитает расходы уже пополненной текущей недели из её же доступных денег', () => {
+    const state = funds(true, { reserve: 0, life: 9000 });
+    state.cal.weeklyOverrides.push({ from: '2026-12-14', to: '2026-12-20', amount: 9000 });
+    state.cal.oneOff = [{ ...salary, date: '2026-12-14' }];
+    const saturday = '2026-12-12';
+    expect(positionBeforeIncome(state, saturday).available).toBe(0); // До зарплаты нужно профинансировать новую неделю.
+    state.cal.oneOff = [{ ...salary, date: '2026-12-11' }];
+    const wednesday = '2026-12-09';
+    expect(positionBeforeIncome(state, wednesday).available).toBe(9000);
+  });
+});
+
+it('суммирует мелкие платежи без погрешности в месячной сводке и календаре', async () => {
+  const { monthDays } = await import('./coverage');
+  const charges = Array.from({ length: 100 }, (_, index) => ({
+    ...payment, key: `cent-${index}`, date, accountId: 'reserve', amount: 0.01,
+  }));
+  const forecast = coverage(input(charges, { life: 40, reserve: 100 }), date, 'cautious', date);
+  expect(forecast.byDay[date]).toBe(139);
+  expect(forecast.months).toMatchObject([{ payments: 1, net: -1 }]);
+  expect(monthDays(charges, {}, forecast, date.slice(0, 7), date).find(row => row.date === date)).toMatchObject({ out: 1, sum: -1 });
+});
+
+it.each(['snapshot_edit', 'journal_integrity'] as const)('приостанавливает рекомендации по досрочке до сверки %s', kind => {
+  const state = input([], undefined);
+  const facts = { card: 1000, lifeAvailable: 1000, reserve: 380000, reserveVerified: true, incomeOnCard: 0, heldOnCard: 0 };
+  const initial = { ...state.cal, marks: state.marks, expenses: state.expenses };
+  expect(safePrepayment(coverageInput(initial, facts), date, 'reserve')).toBeGreaterThan(0);
+  const model = coverageInput(initial, { ...facts, reconciliation: [{ kind, operationId: 'review', accountId: 'life', date, amount: 100 }] });
+  expect(model.unresolvedCash).toBe(true);
+  expect(safePrepayment(model, date, 'reserve')).toBe(0);
 });

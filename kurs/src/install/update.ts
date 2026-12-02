@@ -14,7 +14,7 @@ export async function checkForInstalledUpdate() {
       resolve();
     };
     const check = () => {
-      if (update.state === 'activated' || update.state === 'redundant') finish();
+      if (update.state === 'installed' || update.state === 'activated' || update.state === 'redundant') finish();
     };
     const timeout = window.setTimeout(finish, 15_000);
     update.addEventListener('statechange', check);

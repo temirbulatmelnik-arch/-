@@ -7,7 +7,7 @@ import { moscowClock } from '../domain/funds';
 import { parseAmount } from '../domain/money';
 import type { CalEvent } from '../domain/types';
 import { uid, useStore } from '../store/store';
-import { toast, useCal, useUi } from '../store/ui';
+import { commitFinance, toast, useCal, useUi, writeFinance } from '../store/ui';
 import { useLedger } from './Checkup';
 
 export function ObligationForm({ event }: { event: CalEvent }) {
@@ -40,12 +40,13 @@ export function ObligationForm({ event }: { event: CalEvent }) {
     op.type === 'transfer' && op.shares?.some(share => share.key === key))).slice().reverse();
   const close = () => useUi.getState().set({ event: null });
 
-  function run(action: 'prepare' | 'pay' | 'return') {
-    const result = useStore.getState().recordObligation({
+  async function run(action: 'prepare' | 'pay' | 'return') {
+    const saved = await commitFinance(state => state.recordObligation({
       id: uid(), event: current, action, amount: action === 'return' ? rest : value, date, account, afterSnapshot, partial,
       ...(action === 'pay' ? Object.fromEntries(Object.entries(parts).map(([field, raw]) => [field, parseAmount(raw) ?? undefined])) : {}),
-    });
-    if (!result) {
+    }));
+    if (!saved) return;
+    if (!saved.value) {
       setError('Проверьте сумму, остатки и дату. Для операции в день банковской сверки подтвердите, что она прошла после неё.');
       return;
     }
@@ -58,13 +59,15 @@ export function ObligationForm({ event }: { event: CalEvent }) {
     toast(action === 'prepare' ? 'Перевод записан' : action === 'return' ? 'Возврат в резерв записан' : partial ? 'Часть платежа записана' : 'Платёж записан');
   }
 
-  function undo(id: string, correct: boolean) {
-    setPendingUndo(null);
+  async function undo(id: string, correct: boolean) {
     const op = book.operations.find(row => row.id === id);
-    if (!useStore.getState().voidOperation(id)) {
+    const saved = await commitFinance(state => state.voidOperation(id));
+    if (!saved) return;
+    if (!saved.value) {
       setError('Эта запись уже вошла в банковскую сверку или от неё зависит следующее движение. Сначала проверьте связанные записи.');
       return;
     }
+    setPendingUndo(null);
     setError('');
     if (correct && op && (op.type === 'expense' || op.type === 'debt_payment')) {
       setAmount(String(op.amount));
@@ -161,9 +164,9 @@ export function ObligationForm({ event }: { event: CalEvent }) {
       </div>)}
     </details>}
 
-    {mark?.done && records.length === 0 && <SecondaryButton className="w-full" onClick={() => {
+    {mark?.done && records.length === 0 && <SecondaryButton className="w-full" onClick={async () => {
       if (!confirm('Снять историческую отметку оплаты?')) return;
-      useStore.getState().markEvent(current, false);
+      if (!await writeFinance('markEvent', current, false)) return;
       if (useStore.getState().marks[key]?.done) setError('Отметка связана с банковской операцией.');
     }}>Снять отметку</SecondaryButton>}
     {!mark?.done && <details className="card space-y-2 p-3 text-sm">
@@ -171,13 +174,13 @@ export function ObligationForm({ event }: { event: CalEvent }) {
       <AmountInput value={planAmount} onChange={setPlanAmount} size="md" label="Запланированная сумма" />
       <label className="block">Дата платежа<input className="field mt-1" type="date" value={planDate} onChange={e => setPlanDate(e.target.value)} /></label>
       {current.prepareOn && <label className="block">Дата подготовки<input className="field mt-1" type="date" max={addDays(current.date, -1)}
-        value={current.prepareOn} onChange={e => { if (e.target.value < current.date) useStore.getState().setOverride(key, { prepareOn: e.target.value || undefined }); }} /></label>}
-      <SecondaryButton onClick={() => {
+        value={current.prepareOn} onChange={e => { if (e.target.value < current.date) void writeFinance('setOverride', key, { prepareOn: e.target.value || undefined }); }} /></label>}
+      <SecondaryButton onClick={async () => {
         const planned = parseAmount(planAmount);
         if (planned == null || planned < 0 || !planDate) return;
-        useStore.getState().setOverride(key, { amount: planned, date: planDate }); close();
+        if (await writeFinance('setOverride', key, { amount: planned, date: planDate })) close();
       }}>Сохранить план</SecondaryButton>
-      <SecondaryButton onClick={() => { useStore.getState().clearOverride(key); close(); }}>Вернуть расчётный план</SecondaryButton>
+      <SecondaryButton onClick={async () => { if (await writeFinance('clearOverride', key)) close(); }}>Вернуть расчётный план</SecondaryButton>
     </details>}
   </div>;
 }

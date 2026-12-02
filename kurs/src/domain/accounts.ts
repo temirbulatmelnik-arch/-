@@ -1,15 +1,30 @@
 import type { StatementCheck } from './bankReconciliation';
-import { monthKey } from './dates';
+import { monthKey, today } from './dates';
 import type { CategoryId, Debt, Expense } from './types';
 
 export const LIFE_ACCOUNT = 'life';
 export const RESERVE_ACCOUNT = 'reserve';
+
+export interface SnapshotCapture {
+  /** Локальная версия журнала при записи. Не является временем наблюдения банка. */
+  revision: string;
+  recordedAt: string;
+  timeZone: 'Europe/Moscow';
+  inclusionComplete: boolean;
+  /** IDs whose included version was a pending authorization, instead of a final debit. */
+  authorizationIds?: string[];
+}
+
+export const captureSnapshot = (revision: string, recordedAt: string, inclusionComplete = true, authorizationIds?: string[]): SnapshotCapture =>
+  ({ revision, recordedAt, timeZone: 'Europe/Moscow', inclusionComplete, ...(authorizationIds ? { authorizationIds } : {}) });
 
 export interface BankBalance {
   amount: number;
   date: string;
   at?: string;
   includedIds?: string[];
+  excludedIds?: string[];
+  capture?: SnapshotCapture;
   kind?: 'available' | 'posted';
   reason?: string;
 }
@@ -153,6 +168,9 @@ export interface AccountBook {
   operations: AccountOperation[];
   importBatches?: BankImportBatch[];
   expenseChanges?: { at: string; before: Expense; after?: Expense }[];
+  snapshotReviews?: SnapshotDecision[];
+  expenseReconciliation?: { snapshotId: string; at: string; before: Expense; proposed?: Expense; dismissedAt?: string }[];
+  weekCorrections?: { monday: string; at: string; beforeMinor: number; afterMinor: number }[];
   operationChanges?: OperationChange[];
   paymentAccounts: Record<string, string>;
   splitPlans: SplitPlan[];
@@ -161,6 +179,17 @@ export interface AccountBook {
   historicalLoans?: HistoricalLoan[];
   creditChargeKinds?: Record<string, 'interest' | 'fee'>;
   stress?: { date: string; amount: number; accountId: string };
+}
+
+export interface SnapshotDecision {
+  snapshotId: string;
+  accountId: string;
+  operationId: string;
+  date: string;
+  order: SnapshotOrder;
+  /** Monetary effect of the reviewed revision, in minor units. */
+  effect: number;
+  at: string;
 }
 
 export const EMPTY_BOOK: AccountBook = { accounts: [], operations: [], paymentAccounts: {}, splitPlans: [], splitDebits: [] };
@@ -252,18 +281,20 @@ export function reversibleOperation(op: AccountOperation) {
     ((op.type === 'expense' || op.type === 'debt_payment') && !!(op.eventKey || op.partialFor));
 }
 
+export const externalOperationKey = (op: Pick<AccountOperation, 'accountId' | 'externalId'>) =>
+  op.externalId ? JSON.stringify([op.accountId, op.externalId]) : null;
+
 export function appendOperations(existing: AccountOperation[], incoming: AccountOperation[]): AccountOperation[] {
   const ids = new Set(existing.map(op => op.id));
   const eventKeys = new Set(existing.flatMap(op => op.eventKey && !op.legacy && op.status !== 'voided' ? [op.eventKey] : []));
-  const externalKey = (op: AccountOperation) => op.externalId ? JSON.stringify([op.accountId, op.externalId]) : null;
-  const external = new Set(existing.map(externalKey).filter(k => k != null));
+  const external = new Set(existing.map(externalOperationKey).filter(k => k != null));
   const linkedExpenses = new Set(existing.filter(op => !op.legacyExpense).map(linkedExpenseId).filter(Boolean));
   const reviewed = new Set(existing.flatMap(op => op.type === 'loan_disbursement' && op.auditId ? [op.auditId] : []));
   const added: AccountOperation[] = [];
   const confirmed = new Map<string, AccountOperation>();
   for (const op of incoming) {
     if (!validOperation(op)) continue;
-    const key = externalKey(op);
+    const key = externalOperationKey(op);
     const previous = existing.find(entry => entry.id === op.id);
     if (previous && (previous.type === 'expense' || previous.type === 'credit_purchase') && previous.authorization &&
         previous.type === op.type && !op.authorization && op.status === 'confirmed' && previous.status === 'confirmed' &&
@@ -297,6 +328,11 @@ export function appendOperations(existing: AccountOperation[], incoming: Account
   return added.length || confirmed.size ? [...existing.map(op => confirmed.get(op.id) ?? op), ...added] : existing;
 }
 
+export function includedAuthorizationIds(operations: AccountOperation[], date: string) {
+  return operations.filter(op => op.status === 'confirmed' && op.date <= date &&
+    (op.type === 'expense' || op.type === 'credit_purchase') && op.authorization).map(op => op.id);
+}
+
 export const cashAccount = (e: Pick<Expense, 'source' | 'accountId'>) => e.source === 'credit' ? undefined : e.accountId ?? (e.source === 'reserve' ? RESERVE_ACCOUNT : LIFE_ACCOUNT);
 
 /** Обязательные платежи из резерва учитываются в банковских остатках, но идут вне недельного бюджета. */
@@ -305,11 +341,35 @@ export const countsWeekly = (e: Pick<Expense, 'source' | 'accountId' | 'category
 
 export const weeklyExpenseCents = (e: Expense) => e.weeklyAmount != null ? cents(e.weeklyAmount) : countsWeekly(e) ? cents(e.amount) : 0;
 
-export function recordedAfter(op: { id: string; date: string; at?: string }, anchor: BankBalance): boolean {
-  if (anchor.includedIds?.includes(op.id) || op.date < anchor.date) return false;
-  if (op.date > anchor.date) return true;
-  return !!(op.at && anchor.at && (Date.parse(op.at) > Date.parse(anchor.at)
-    || (anchor.includedIds !== undefined && Date.parse(op.at) === Date.parse(anchor.at))));
+export type SnapshotOrder = 'included' | 'after' | 'unknown';
+
+type SnapshotOperation = Pick<AccountOperation, 'id' | 'date' | 'at'> & Partial<Pick<AccountOperation, 'createdAt' | 'origin' | 'legacyExpense'>>;
+
+export function snapshotIdentity(accountId: string, anchor: BankBalance, key?: string) {
+  return JSON.stringify([accountId, key, anchor.date, cents(anchor.amount), anchor.at,
+    anchor.kind, anchor.capture?.revision, anchor.capture?.recordedAt]);
+}
+
+export function reviewedSnapshotOrder(decisions: SnapshotDecision[] | undefined, op: SnapshotOperation, effect: number) {
+  const decision = decisions?.find(row => row.operationId === op.id && row.date === op.date);
+  return decision && (decision.order !== 'included' || decision.effect === effect) ? decision.order : undefined;
+}
+
+export function snapshotOrder(op: SnapshotOperation, anchor: BankBalance, linkedId?: string): SnapshotOrder {
+  const has = (list?: string[]) => list?.includes(op.id) || linkedId != null && list?.includes(linkedId);
+  if (op.date === anchor.date && has(anchor.excludedIds)) return 'after';
+  if (has(anchor.includedIds) || op.date < anchor.date) return 'included';
+  if (op.date > anchor.date) return 'after';
+  if (op.at && anchor.at) {
+    const delta = Date.parse(op.at) - Date.parse(anchor.at);
+    if (delta < 0) return 'included';
+    if (delta > 0) return 'after';
+  }
+  return 'unknown';
+}
+
+export function recordedAfter(op: SnapshotOperation, anchor: BankBalance): boolean {
+  return snapshotOrder(op, anchor) === 'after';
 }
 
 export interface Posting { account: string; amount: number }
@@ -385,30 +445,63 @@ export function accountProjection(book: AccountBook, expenses: Expense[], now: s
     if (!anchor) return { ...account, expected: null };
     let delta = 0;
     for (const op of confirmed) {
-      const e = op.legacyExpense ? { ...op, id: linkedExpenseId(op) ?? op.id, at: op.at ?? op.createdAt } : op;
-      if (!anchor.includedIds?.includes(op.id) && recordedAfter(e, anchor)) delta += accountMovement(op, account.id);
+      const entry = op.legacyExpense && !anchor.kind && !anchor.capture && !op.at ? { ...op, at: op.createdAt } : op;
+      const effect = accountMovement(entry, account.id);
+      const id = snapshotIdentity(account.id, anchor);
+      const reviews = book.snapshotReviews?.filter(row => row.snapshotId === id).reverse();
+      if ((reviewedSnapshotOrder(reviews, entry, effect) ?? snapshotOrder(entry, anchor, linkedExpenseId(entry))) === 'after') delta += effect;
     }
     return { ...account, expected: kopecks(anchor.amount + rubles(delta)) };
   });
 }
 
+export function debtSnapshot(debt: Debt, now: string): BankBalance | null {
+  return (debt.bankBalance && debt.bankBalance.date <= now ? debt.bankBalance : null) ??
+    (debt.updatedAt && Number.isFinite(Date.parse(debt.updatedAt)) && today(new Date(debt.updatedAt)) <= now
+      ? { amount: debt.balance, date: today(new Date(debt.updatedAt)), at: debt.updatedAt } : null);
+}
+
+export function debtMovement(op: AccountOperation, debtId: string) {
+  return -(postings(op).find(p => p.account === `debt:${debtId}`)?.amount ?? 0);
+}
+
 export function debtProjection(debt: Debt, expenses: Expense[], book: AccountBook, now: string, estimatedInterest = 0) {
-  const anchor = debt.bankBalance ?? (debt.updatedAt ? { amount: debt.balance, date: debt.updatedAt.slice(0, 10), at: debt.updatedAt } : null);
+  const anchor = debtSnapshot(debt, now);
+  const snapshotId = anchor && snapshotIdentity(debt.id, anchor, 'debt');
+  const decisions = snapshotId ? book.snapshotReviews?.filter(row => row.snapshotId === snapshotId).reverse() : undefined;
+  const snapshotIssues: { operationId: string; amount: number; date: string; effect: number; snapshotId: string }[] = [];
   const amounts = () => ({ purchases: 0, fees: 0, interest: 0, loanDisbursements: 0, principal: 0, refunds: 0 });
   const after = amounts(), inBase = amounts(), unverified = amounts();
-  const includedIds = new Set(anchor?.includedIds);
-  const target = (entry: { id: string; date: string; at?: string }, booked = false) => {
-    if (booked || includedIds.has(entry.id)) return inBase;
-    if (!anchor || recordedAfter(entry, anchor)) return after;
-    if (entry.date === anchor.date && (!entry.at || !anchor.at)) return unverified;
-    return inBase;
+  const target = (entry: AccountOperation, booked = false) => {
+    if (booked) return inBase;
+    if (!anchor) return after;
+    const effect = debtMovement(entry, debt.id);
+    const order = reviewedSnapshotOrder(decisions, entry, effect) ?? snapshotOrder(entry, anchor, linkedExpenseId(entry));
+    if (order === 'unknown' && snapshotId && effect) snapshotIssues.push({ operationId: entry.id, amount: entry.amount, date: entry.date, effect: rubles(effect), snapshotId });
+    return order === 'after' ? after : order === 'included' ? inBase : unverified;
   };
   let unknown = 0, unallocated = 0;
   const operations = journalOperations(book, expenses);
   for (const op of operations) {
-    if (op.status !== 'confirmed' || op.date > now || !('debtId' in op) || op.debtId !== debt.id) continue;
-    const entry = op.legacyExpense ? { ...op, id: linkedExpenseId(op) ?? op.id, at: op.at ?? op.createdAt } : op;
-    const totals = target(entry, 'debtBooked' in op && op.debtBooked === true);
+    if (op.date > now || !('debtId' in op) || op.debtId !== debt.id) continue;
+    if (anchor && anchor.kind !== 'posted' && op.type === 'credit_purchase' && anchor.includedIds?.includes(op.id) &&
+        anchor.capture?.authorizationIds?.includes(op.id) && !anchor.excludedIds?.includes(op.id)) {
+      if (op.authorization && op.status === 'voided') { after.purchases -= cents(op.amount); continue; }
+      if (op.authorizationBase && op.status === 'confirmed') {
+        const base = cents(op.authorizationBase.amount);
+        const change = cents(op.amount) - base;
+        const order = reviewedSnapshotOrder(decisions, op, change) ?? snapshotOrder(op, { ...anchor, includedIds: undefined });
+        inBase.purchases += order === 'included' ? cents(op.amount) : base;
+        if (order === 'after') after.purchases += change;
+        if (order === 'unknown' && snapshotId && change) {
+          unverified.purchases += change;
+          snapshotIssues.push({ operationId: op.id, amount: op.amount, date: op.date, effect: rubles(change), snapshotId });
+        }
+        continue;
+      }
+    }
+    if (op.status !== 'confirmed') continue;
+    const totals = target(op, 'debtBooked' in op && op.debtBooked === true);
     switch (op.type) {
       case 'credit_purchase': totals.purchases += cents(op.amount); break;
       case 'loan_disbursement': totals.loanDisbursements += cents(op.amount); break;
@@ -434,7 +527,7 @@ export function debtProjection(debt: Debt, expenses: Expense[], book: AccountBoo
     basis: debt.balance, basisKind: debt.bankBalance ? 'bank' as const : anchor ? 'recorded' as const : 'undated' as const,
     added: toRubles(after), alreadyCovered: toRubles(inBase), missingTime: toRubles(unverified),
     classifiedLoanHistory: rubles(archivedLoans.reduce((sum, row) => sum + cents(row.amount), 0)),
-    unknownPrincipal: rubles(unknown), unallocatedPayments: rubles(unallocated), difference: debt.bankBalance ? kopecks(estimated - debt.bankBalance.amount) : null };
+    unknownPrincipal: rubles(unknown), unallocatedPayments: rubles(unallocated), snapshotIssues, difference: debt.bankBalance ? kopecks(estimated - debt.bankBalance.amount) : null };
 }
 
 export function debtActivity(book: AccountBook, expenses: Expense[], from: string, to: string) {
@@ -497,7 +590,7 @@ export function bookOperationAllowed(op: AccountOperation, book: AccountBook, de
   if (expense.source === 'credit' ? !expense.creditCard || expense.creditCard !== op.debtId || op.accountId !== op.debtId
     : cashAccount(expense) !== op.accountId || op.debtId != null) return false;
   const refunded = book.operations.reduce((sum, entry) =>
-    sum + (entry.type === 'refund' && entry.expenseId === expense.id && entry.status === 'confirmed' ? cents(entry.amount) : 0), 0);
+    sum + (entry.id !== op.id && entry.type === 'refund' && entry.expenseId === expense.id && entry.status === 'confirmed' ? cents(entry.amount) : 0), 0);
   return refunded + cents(op.amount) <= cents(expense.amount);
 }
 
@@ -538,7 +631,14 @@ export function validBankBalance(b?: BankBalance): boolean {
     && (b.at == null || (typeof b.at === 'string' && Number.isFinite(Date.parse(b.at))))
     && (b.kind == null || b.kind === 'available' || b.kind === 'posted')
     && (b.reason == null || typeof b.reason === 'string')
-    && (b.includedIds == null || stringList(b.includedIds)));
+    && (b.includedIds == null || stringList(b.includedIds)) && (b.excludedIds == null || stringList(b.excludedIds))
+    && (b.capture == null || validSnapshotCapture(b.capture)));
+}
+
+export function validSnapshotCapture(capture: SnapshotCapture) {
+  return !!capture && typeof capture.revision === 'string' && !!capture.revision && capture.timeZone === 'Europe/Moscow' &&
+    typeof capture.inclusionComplete === 'boolean' && typeof capture.recordedAt === 'string' && Number.isFinite(Date.parse(capture.recordedAt)) &&
+    (capture.authorizationIds == null || stringList(capture.authorizationIds));
 }
 
 const stringList = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === 'string' && !!item);

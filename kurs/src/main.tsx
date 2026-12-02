@@ -18,7 +18,7 @@ const render = () => createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 );
 void openFinanceProfile().then(async () => {
-  if (import.meta.env.VITE_DEMO) (await import('./demo')).startDemo();
+  if (import.meta.env.VITE_DEMO) await (await import('./demo')).startDemo();
   render();
 });
 
@@ -32,12 +32,17 @@ if (!import.meta.env.VITE_NO_SW && 'serviceWorker' in navigator && window.isSecu
     const next = workers.controller;
     if (controller?.scriptURL === url && next?.scriptURL === url && next !== controller) {
       // Перезагрузка по кнопке сохраняет возможность закончить открытую форму.
-      useUi.getState().set({ pwaUpdateReady: true });
+      useUi.getState().set({ pwaUpdateReady: true, pwaUpdateWaiting: false });
     }
     controller = next;
   });
 
   void workers.register(url, { updateViaCache: 'none' }).then(registration => {
+    const showWaiting = () => {
+      useUi.getState().set({ pwaUpdateWaiting: registration.waiting != null && workers.controller != null });
+    };
+    registration.addEventListener('updatefound', () => registration.installing?.addEventListener('statechange', showWaiting));
+    showWaiting();
     const check = () => {
       if (document.visibilityState === 'visible') void registration.update().catch(() => {});
     };

@@ -1,26 +1,27 @@
-import { groupablePaymentMatches, journalReview, materializeJournal } from '../domain/journal';
+import { groupablePaymentMatches, journalReview, materializeJournal, queueExpenseReview } from '../domain/journal';
 import { allocatePayrollReceipt, payrollReceiptParts } from '../domain/payrollReceipts';
 // Данные и архивы хранятся в браузере устройства.
 // Резервная копия — файл JSON (Настройки → Данные), календарь — файл .ics.
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
-import { createFinanceStorage, FINANCE_KEY, FINANCE_SCHEMA, LEGACY_KEY, MIGRATION_BACKUP_KEY, PREVIOUS_FINANCE_KEY,
-  migrationProblem, readMigrationBackup, reportFinanceArchiveProblem } from './financeStorage';
+import { createFinanceStorage, digest, FINANCE_KEY, FINANCE_SCHEMA, LEGACY_KEY, MIGRATION_BACKUP_KEY, PREVIOUS_FINANCE_KEY,
+  migrationProblem, persistFinance, readLegacyFinance, readMigrationBackup, reportFinanceArchiveProblem, reportFinanceStorageUnavailable, type FinanceCommand, type FinanceRuntime } from './financeStorage';
 import { financeLocalStorage, historicalFinanceArchives, loadFinanceArchives, relocateFinanceArchives } from './financeArchives';
+import { createLiveFinance } from './liveFinance';
+import { includedAuthorizationIds } from '../domain/accounts';
 import { dryRunFinanceMigration } from '../domain/financeMigration';
-import { accountOptions, appendOperations, cents, kopecks, bookOperationAllowed, canonicalBook, cashAccount, linkedExpenseId, expenseOperation, EMPTY_BOOK, LIFE_ACCOUNT, RESERVE_ACCOUNT, reversibleOperation, reviseOperations, validAmount, validDate, validSplitDebit, validSplitPlan, validPayoffTerms, type PayoffTerms, type AccountBook, type AccountOperation, type BankBalance, type BankImportBatch, type CashAccount, type SplitDebit, type SplitPlan } from '../domain/accounts';
+import { accountMovement, accountOptions, appendOperations, budgetExpenses, captureSnapshot, cents, kopecks, bookOperationAllowed, canonicalBook, cashAccount, debtMovement, linkedExpenseId, expenseOperation, EMPTY_BOOK, LIFE_ACCOUNT, RESERVE_ACCOUNT, reversibleOperation, reviseOperations, validAmount, validBankBalance, validDate, validOperation, validSplitDebit, validSplitPlan, validPayoffTerms, weeklyExpenseCents, type PayoffTerms, type AccountBook, type AccountOperation, type BankBalance, type BankImportBatch, type CashAccount, type SplitDebit, type SplitPlan } from '../domain/accounts';
 import { DEFAULT_MODEL } from '../domain/models';
 import { DEFAULT_PREPARATION_TIME, moscowClock, paymentBudget, paymentShares, partialPayments, weeklyTopUp, type FundingMode } from '../domain/funds';
 import { coverageInput, safePrepayment } from '../domain/coverage';
 import { bridgeWeek } from '../domain/bridge';
 import { annuity, cashIncomeEvent, eventsBetween } from '../domain/calendar';
-import { addDays, monthKey, monthsBetween, toKey, today, weekStart } from '../domain/dates';
+import { addDays, monthKey, monthsBetween, today, weekStart } from '../domain/dates';
 import { setPlanSource, totalDebt, weeklyLimit, type PlanConfig } from '../domain/plan';
 import { validPayroll, type PayrollProfile } from '../domain/payroll';
 import { mergeSeed } from '../domain/planUpdate';
 import type { Bridge } from '../domain/bridge';
-import { exchangeRevision } from '../domain/exchange';
-import { canVoidOperation, freshReserve, heldKeys, ledger, reserveAnchor, type Checkup } from '../domain/ledger';
+import { buildExchange, exchangeRevision } from '../domain/exchange';
+import { canVoidOperation, cashSnapshots, expenseSnapshot, freshReserve, heldKeys, ledger, reserveAnchor, type Checkup } from '../domain/ledger';
 import type { CalEvent, CalendarOverride, CardBalance, ChecklistItem, Debt, DebtSnapshot, EventMark, Expense, FixedItem, IncomeTemplate, MemoryRule, PlanSeed, ReserveMove, Settings, StrategySection, WeekClosure, WeeklyOverride, WishItem } from '../domain/types';
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -89,7 +90,7 @@ type ObligationAction = {
   principal?: number; interest?: number; fee?: number;
 };
 
-interface Actions {
+export interface Actions {
   loadSeed: (seed: PlanSeed, code?: string) => void;
   /** новая редакция плана: стратегия меняется, данные остаются */
   updateFromSeed: (seed: PlanSeed, code: string) => void;
@@ -133,7 +134,9 @@ interface Actions {
   setFixed: (list: FixedItem[]) => void;
   clearOverride: (key: string) => void;
   startEmpty: () => void;
-  addExpenses: (items: Omit<Expense, 'id' | 'createdAt'>[]) => void;
+  addExpenses: (items: Omit<Expense, 'id' | 'createdAt'>[], snapshotTiming?: 'after' | 'included' | 'unknown') => void;
+  resolveSnapshotOrder: (accountId: string, snapshotId: string, operationId: string, order: 'included' | 'after') => boolean;
+  dismissSnapshotEdit: (snapshotId: string, expenseId: string) => void;
   updateExpense: (id: string, patch: Partial<Expense>) => void;
   removeExpense: (id: string) => void;
   /** отметить событие календаря; для платежа по долгу остаток уменьшается на оценку погашения */
@@ -192,6 +195,19 @@ function afterCashPoints(s: Data, points: (ReturnType<typeof ledger>['cardFrom']
   return update;
 }
 
+function recordAfterSnapshot(s: State, book: AccountBook, ops: AccountOperation[], order: 'after' | 'included' | 'unknown' = 'after') {
+  if (!ops.length) return book;
+  const date = today();
+  const anchors = cashSnapshots(s, date);
+  const accounts = { ...anchors.extra, ...anchors.debts, [LIFE_ACCOUNT]: anchors.card, [RESERVE_ACCOUNT]: anchors.reserve };
+  const reviews = ops.flatMap(op => op.date === date ? Object.entries(accounts).flatMap(([accountId, anchor]) => {
+    const effect = anchor?.debtId ? debtMovement(op, anchor.debtId) : accountMovement(op, accountId);
+    if (!anchor?.snapshotId || anchor.date !== date || !effect || op.at && anchor.at && Date.parse(op.at) < Date.parse(anchor.at)) return [];
+    return [{ accountId, snapshotId: anchor.snapshotId, operationId: op.id, order, date, effect, at: nowIso() }];
+  }) : []);
+  return reviews.length ? { ...book, snapshotReviews: [...book.snapshotReviews ?? [], ...reviews] } : book;
+}
+
 /** Persist deterministic links while older backups can still reconstruct the same entries. */
 function withExpenses(book: AccountBook, expenses: Expense[]): AccountBook {
   const explicit = book.operations.filter(op => !op.legacyExpense);
@@ -200,26 +216,49 @@ function withExpenses(book: AccountBook, expenses: Expense[]): AccountBook {
   return { ...book, operations: [...explicit, ...entries] };
 }
 
+function archiveWeekCorrections(before: Data, after: Data) {
+  const weeks = Object.keys(before.closures).filter(monday => after.closures[monday]?.at === before.closures[monday].at);
+  if (!weeks.length) return after.accountBook;
+  const metrics = (state: Data) => {
+    const values = new Map<string, number>();
+    for (const expense of budgetExpenses(state.expenses, state.accountBook)) {
+      const monday = weekStart(expense.date);
+      if (before.closures[monday]) values.set(monday, (values.get(monday) ?? 0) + weeklyExpenseCents(expense));
+    }
+    return values;
+  };
+  const prior = metrics(before);
+  const current = metrics(after);
+  const changes = weeks.flatMap(monday => {
+    const beforeMinor = prior.get(monday) ?? 0;
+    const afterMinor = current.get(monday) ?? 0;
+    return beforeMinor === afterMinor ? [] : [{ monday, at: nowIso(), beforeMinor, afterMinor }];
+  });
+  return changes.length ? { ...after.accountBook, weekCorrections: [...after.accountBook.weekCorrections ?? [], ...changes] } : after.accountBook;
+}
+
 const includedAt = (expenses: Expense[], date: string) => expenses.filter(e => e.date <= date).map(e => e.id);
 
 const operationIdsAt = (book: AccountBook, date: string) =>
   book.operations.filter(op => op.status === 'confirmed' && op.date <= date).map(op => op.id);
 
-function captureCardBalance(balance: CardBalance, expenses: Expense[], book: AccountBook): CardBalance {
+function captureCardBalance(balance: CardBalance, expenses: Expense[], book: AccountBook, revision?: string): CardBalance {
   if (balance.at || balance.kind && balance.operationIds) return balance;
-  return { ...balance, ...(balance.date === today() ? { at: nowIso() } : {}),
+  const currentManual = balance.source === 'manual' && balance.date === today() && revision;
+  const at = nowIso();
+  return { ...balance, ...(currentManual ? { capture: captureSnapshot(revision, at, true, includedAuthorizationIds(book.operations, balance.date)), ...(!balance.kind ? { at } : {}) } : {}),
     includedExpenseIds: balance.includedExpenseIds ?? includedAt(expenses, balance.date), operationIds: balance.operationIds ?? operationIdsAt(book, balance.date) };
 }
 
 /** Старые файлы обмена сохраняли время импорта только в журнале. */
-function restoreCardTime(balance: CardBalance | null, imports: ImportRecord[]): CardBalance | null {
-  if (!balance || balance.at || balance.kind || balance.source !== 'manual') return balance;
+function restoreLegacyCardBoundary(balance: CardBalance | null, imports: ImportRecord[]): CardBalance | null {
+  if (!balance || balance.at || balance.legacyRecordedAt || balance.kind || balance.source !== 'manual') return balance;
   const entry = [...imports].reverse().find(({ snapshot }) => {
     const prior = snapshot.cardBalance;
     return !prior || prior.date !== balance.date || prior.amount !== balance.amount || prior.source !== balance.source;
   });
-  if (!entry || toKey(new Date(entry.at)) !== balance.date) return balance;
-  return { ...balance, at: entry.at };
+  if (!entry || !Number.isFinite(Date.parse(entry.at)) || today(new Date(entry.at)) !== balance.date) return balance;
+  return { ...balance, legacyRecordedAt: entry.at };
 }
 
 const EMPTY: Data = {
@@ -238,10 +277,11 @@ function withSnapshot(debts: Debt[], snapshots: DebtSnapshot[]): { debts: Debt[]
 /** Применить изменение к долгу: закрыт при нуле, аннуитету (Сплит) пересчитать платёж после досрочки */
 function bankDebt(debt: Debt, amount: number, s: Data): Debt {
   const now = new Date();
-  const date = toKey(now);
+  const date = today(now);
   const next = patchDebt(debt, amount);
   return { ...next, updatedAt: now.toISOString(), bankBalance: {
     amount: next.balance, date, at: now.toISOString(),
+    capture: captureSnapshot(exchangeRevision(s), now.toISOString(), true, includedAuthorizationIds(s.accountBook.operations, date)),
     includedIds: [...operationIdsAt(s.accountBook, date), ...s.expenses.filter(e => e.creditCard === debt.id && e.date <= date).map(e => e.id)],
   } };
 }
@@ -265,8 +305,30 @@ function patchDebt(d: Debt, balance: number, recalc = false): Debt {
   return { ...d, balance: b, closed, closedOn: closed ? (d.closedOn ?? today()) : undefined, rule, updatedAt: nowIso() };
 }
 
+const runtime: FinanceRuntime<State> = {};
+const browserProfile = typeof window !== 'undefined' && typeof document !== 'undefined';
+const liveJournal = browserProfile && 'indexedDB' in window ? createLiveFinance(window.indexedDB) : null;
+const journalNotifications = liveJournal && 'BroadcastChannel' in window ? new BroadcastChannel('kurs-finance-journal') : null;
+const originalKeys = [FINANCE_KEY, PREVIOUS_FINANCE_KEY, LEGACY_KEY, MIGRATION_BACKUP_KEY];
+const verifyMigration = (before: Data, after: Data) => dryRunFinanceMigration(before, today(), after).canCommit;
+let signedSource: (string | null)[] = [];
+let signature = '';
+
+function legacySignature() {
+  const raw = originalKeys.map(key => window.localStorage.getItem(key));
+  if (raw.some((value, index) => value !== signedSource[index])) {
+    signedSource = raw;
+    signature = digest(JSON.stringify(raw));
+  }
+  return signature;
+}
+
+function readOriginalProfile(allowChanged = false) {
+  return readLegacyFinance(financeLocalStorage(), prepareLegacyData, verifyMigration, normalizeJournalData, allowChanged);
+}
+
 export const useStore = create<State>()(
-  persist(
+  persistFinance(
     (commit, read) => {
       let staged: State | undefined;
       const get = () => staged ?? read();
@@ -279,10 +341,9 @@ export const useStore = create<State>()(
           const historicalKeys = new Set(state.accountBook.operations.filter(op => op.legacy).map(op => op.eventKey));
           const replacesHistory = patch.accountBook && next.accountBook.operations.some(op => !op.legacy && op.eventKey && historicalKeys.has(op.eventKey));
           const legacyChanged = !!(patch.marks || patch.reserveLog || patch.oneOff || replacesHistory);
-          if (legacyChanged || !next.accountBook.journalVersion) {
-            return { ...patch, accountBook: materializeJournal(next, legacyChanged).accountBook };
-          }
-          return patch;
+          const journal = legacyChanged || !next.accountBook.journalVersion ? materializeJournal(next, legacyChanged) : next;
+          const accountBook = patch.imports ? journal.accountBook : archiveWeekCorrections(state, journal);
+          return accountBook === next.accountBook ? patch : { ...patch, accountBook };
         };
         if (staged) staged = { ...staged, ...apply(staged) };
         else commit(apply);
@@ -337,9 +398,14 @@ export const useStore = create<State>()(
       updateFromSeed: (seed, code) => set(s => ({ ...mergeSeed(s, seed), planRev: seed.rev ?? s.planRev, planCode: code })),
       applySync: (patch, summary) => set(s => {
         const next: Partial<Data> = { ...patch };
-        if (patch.cardBalance) next.cardBalance = captureCardBalance(patch.cardBalance, patch.expenses ?? s.expenses, patch.accountBook ?? s.accountBook);
+        if (patch.cardBalance) next.cardBalance = captureCardBalance(patch.cardBalance, patch.expenses ?? s.expenses, patch.accountBook ?? s.accountBook,
+          !patch.cardBalance.kind ? exchangeRevision(s) : undefined);
         if (!patch.reserveLog && patch.reserve != null && patch.reserve !== s.reserve) {
-          next.reserveLog = [...s.reserveLog, { id: uid(), date: today(), at: nowIso(), abs: true, operationIds: operationIdsAt(patch.accountBook ?? s.accountBook, today()), amount: patch.reserve - s.reserve, note: 'Сверка из чата «Финансы»' }];
+          const date = today();
+          const book = patch.accountBook ?? s.accountBook;
+          next.reserveLog = [...s.reserveLog, { id: uid(), date, abs: true, operationIds: operationIdsAt(book, date),
+            capture: captureSnapshot(exchangeRevision(s), nowIso(), true, includedAuthorizationIds(book.operations, date)),
+            snapshotAmount: patch.reserve, amount: patch.reserve - s.reserve, note: 'Сверка из чата «Финансы»' }];
         }
         if (patch.savings != null && patch.savings !== s.savings) {
           next.savingsLog = [...s.savingsLog, { id: uid(), date: today(), amount: patch.savings - s.savings, note: 'Сверка из чата «Финансы»' }];
@@ -351,6 +417,8 @@ export const useStore = create<State>()(
         if (summary != null) {
           const { imports, settings, planCode, ready, ...snapshot } = pickData(s);
           void settings; void planCode; void ready;
+          const candidate = materializeJournal({ ...s, ...next }, !!(next.marks || next.reserveLog || next.oneOff));
+          next.accountBook = archiveWeekCorrections(s, candidate);
           next.imports = [...imports, { id: uid(), at: nowIso(), summary, revision: exchangeRevision(s), afterRevision: exchangeRevision({ ...s, ...next }), snapshot }].slice(-5);
         }
         return next;
@@ -360,7 +428,7 @@ export const useStore = create<State>()(
         const date = today();
         const previous = s.accountBook.accounts.find(a => a.id === id);
         const balance: BankBalance | undefined = amount == null ? previous?.balance : {
-          amount, date, at: nowIso(),
+          amount, date, capture: captureSnapshot(exchangeRevision(s), nowIso(), true, includedAuthorizationIds(s.accountBook.operations, date)),
           includedIds: [...operationIdsAt(s.accountBook, date), ...s.expenses.filter(e => cashAccount(e) === id && e.date <= date).map(e => e.id)],
         };
         const account: CashAccount = { id, name: name.trim(), balance };
@@ -500,13 +568,17 @@ export const useStore = create<State>()(
         if (points.some(point => point && date < point.date) || (orderUnknown && !afterSnapshot)) return false;
         const topUp = bridgeWeek(s.bridge, monday)?.fromReserve ?? weeklyLimit(s.debts, monday, s.weeklyOverrides);
         if (s.accountBook.paymentRouting === 'life' && cents(amount) !== cents(topUp)) return false;
+        const currentWeekMovements = date >= monday && s.accountBook.operations.some(row => row.status === 'confirmed' && row.date >= monday &&
+          row.date <= now && (accountMovement(row, LIFE_ACCOUNT) !== 0 || row.type === 'allocation' && row.accountId === LIFE_ACCOUNT));
+        const beforeWeek = currentWeekMovements ? ledger({ ...s, now: addDays(monday, -1) }) : led;
+        if (beforeWeek.lifeAvailable == null || beforeWeek.reconciliation.some(row => row.kind === 'snapshot_order' && row.accountId === LIFE_ACCOUNT)) return false;
         const id = s.accountBook.operations.some(op => op.id === key) ? uid() : key;
         const op: AccountOperation = { id, type: 'transfer', purpose: 'weekly', eventKey: key,
           accountId: RESERVE_ACCOUNT, toAccountId: LIFE_ACCOUNT, amount: kopecks(amount), ...confirmation(date),
-          weeklyCarry: Math.max(0, led.lifeAvailable) };
+          weeklyCarry: Math.max(0, beforeWeek.lifeAvailable) };
         const operations = appendOperations(s.accountBook.operations, [op]);
         if (operations === s.accountBook.operations) return false;
-        set({ ...(afterSnapshot ? afterCashPoints(s, points, id, date) : {}), accountBook: { ...s.accountBook, operations },
+        set({ ...(afterSnapshot ? afterCashPoints(s, points, id, date) : {}), accountBook: recordAfterSnapshot(s, { ...s.accountBook, operations }, [op]),
           marks: { ...s.marks, [key]: { done: true, amount: op.amount, paidDate: date, at: nowIso() } } });
         return true;
       },
@@ -535,7 +607,9 @@ export const useStore = create<State>()(
         if (op.type === 'income' && op.payrollParts) for (const part of op.payrollParts) {
           marks[part.key] ??= { done: true, at: nowIso(), paidDate: op.date, amount: part.amount };
         }
-        set({ accountBook: reviseOperations(s.accountBook, operations, nowIso(), 'Уточнение операции'), marks });
+        const book = reviseOperations(s.accountBook, operations, nowIso(), 'Уточнение операции');
+        const newManual = op.origin === 'manual' && op.status === 'confirmed' && op.at && !s.accountBook.operations.some(row => row.id === op.id);
+        set({ accountBook: newManual ? recordAfterSnapshot(s, book, [op]) : book, marks });
         return true;
       },
       linkPayrollReceipt: (id, keys) => {
@@ -605,7 +679,7 @@ export const useStore = create<State>()(
         if (last?.afterRevision && last.afterRevision !== exchangeRevision(s)) return {};
         const snapshot = s.imports[i].snapshot;
         const imports = s.imports.slice(0, i);
-        return { ...snapshot, imports, exchangePatchIds: snapshot.exchangePatchIds ?? [], accountBook: { ...(snapshot.accountBook ?? EMPTY_BOOK), paymentRouting: 'life' }, work: snapshot.work ?? null, cardBalance: restoreCardTime(snapshot.cardBalance, imports) };
+        return { ...snapshot, imports, exchangePatchIds: snapshot.exchangePatchIds ?? [], accountBook: { ...(snapshot.accountBook ?? EMPTY_BOOK), paymentRouting: 'life' }, work: snapshot.work ?? null, cardBalance: restoreLegacyCardBoundary(snapshot.cardBalance, imports) };
       }),
       toggleCheck: id => set(s => {
         const base = s.checklist.find(c => c.id === id)?.done ?? false;
@@ -613,6 +687,7 @@ export const useStore = create<State>()(
         return { checks: { ...s.checks, [id]: { done: !cur, at: nowIso() } } };
       }),
       closeWeek: c => set(s => {
+        if (s.closures[c.monday]) return {};
         // воскресное пополнение: из резерва на карту жизни; в календаре отмечается пополнение следующей недели
         const key = `wk:${addDays(c.monday, 7)}`;
         const top = s.accountBook.operations.some(op => !op.legacy && op.eventKey === key) ? 0 : c.topUp ?? 0;
@@ -645,9 +720,10 @@ export const useStore = create<State>()(
         if (c.toReserve > 0) entries.push({ ...confirmation(date), id: uid(), amount: c.toReserve, accountId: LIFE_ACCOUNT,
           toAccountId: RESERVE_ACCOUNT, type: 'transfer', purpose: 'sweep' });
         const accountBook = { ...s.accountBook, operations: appendOperations(s.accountBook.operations, entries) };
+        const capture = captureSnapshot(exchangeRevision(s), at, true, includedAuthorizationIds(accountBook.operations, date));
         const includedExpenseIds = includedAt(s.expenses, date);
         const operationIds = operationIdsAt(accountBook, date);
-        const entry: Checkup = { ...c, topUp, id: uid(), at, date, after, operationIds, ...(unmatchedOnCard > 0 ? { unmatchedOnCard } : {}) };
+        const entry: Checkup = { ...c, topUp, id: uid(), at, date, after, operationIds, capture, ...(unmatchedOnCard > 0 ? { unmatchedOnCard } : {}) };
         const marks = topUp > 0 ? { ...s.marks, [key]: { done: true, amount: topUp, at, paidDate: date } } : s.marks;
         const closures = closure && !s.closures[c.monday] ? { ...s.closures, [c.monday]: { ...closure, topUp: c.topUp, at } } : s.closures;
         const note = [c.topUp > 0 ? `на карту ${Math.round(c.topUp)}` : '', c.toReserve > 0 ? `с карты ${Math.round(c.toReserve)}` : ''].filter(Boolean).join(', ');
@@ -662,8 +738,8 @@ export const useStore = create<State>()(
           marks,
           closures,
           reserve: after.reserve,
-          reserveLog: [...s.reserveLog, { id: uid(), date, at, abs: true, operationIds, amount: after.reserve - s.reserve, note: `Сверка с банком${note ? `: ${note}` : ''}` }],
-          cardBalance: { amount: after.card, date, source: 'manual' as const, at, includedExpenseIds, operationIds, ...(unmatchedOnCard > 0 ? { unmatchedOnCard } : {}) },
+          reserveLog: [...s.reserveLog, { id: uid(), date, at, abs: true, operationIds, capture, snapshotAmount: after.reserve, amount: after.reserve - s.reserve, note: `Сверка с банком${note ? `: ${note}` : ''}` }],
+          cardBalance: { amount: after.card, date, source: 'manual' as const, at, capture, includedExpenseIds, operationIds, ...(unmatchedOnCard > 0 ? { unmatchedOnCard } : {}) },
           ...(debts !== s.debts ? withSnapshot(debts, s.snapshots) : {}),
         };
       }),
@@ -687,7 +763,7 @@ export const useStore = create<State>()(
         const led = ledger(s);
         const unmatched = b.date === moscowClock().date && led.card != null
           ? kopecks(led.unmatchedOnCard + Math.max(0, b.amount - led.card)) : 0;
-        return { cardBalance: captureCardBalance({ ...b, ...(unmatched > 0 ? { unmatchedOnCard: unmatched } : {}) }, s.expenses, s.accountBook) };
+        return { cardBalance: captureCardBalance({ ...b, ...(unmatched > 0 ? { unmatchedOnCard: unmatched } : {}) }, s.expenses, s.accountBook, exchangeRevision(s)) };
       }),
       setFixed: list => set({ fixed: list }),
       clearOverride: key => set(s => {
@@ -696,10 +772,32 @@ export const useStore = create<State>()(
         return { overrides };
       }),
 
-      addExpenses: items => set(s => {
-        const expenses = [...s.expenses, ...items.filter(i => validAmount(i.amount) && i.amount > 0 && validDate(i.date))
-          .map(i => ({ ...i, id: uid(), createdAt: nowIso() }))].sort((a, b) => a.date.localeCompare(b.date));
-        return { expenses, accountBook: withExpenses(s.accountBook, expenses) };
+      addExpenses: (items, snapshotTiming) => set(s => {
+        const created = items.filter(i => validAmount(i.amount) && i.amount > 0 && validDate(i.date))
+          .map(i => ({ ...i, id: uid(), createdAt: nowIso() }));
+        if (!created.length) return {};
+        const expenses = [...s.expenses, ...created].sort((a, b) => a.date.localeCompare(b.date));
+        const book = withExpenses(s.accountBook, expenses);
+        const manual = created.filter(e => e.origin === 'manual' && !e.occurredAt && !e.bankRoutePending);
+        return { expenses, accountBook: recordAfterSnapshot(s, book, manual.map(e => expenseOperation(e, book)), snapshotTiming) };
+      }),
+      resolveSnapshotOrder: (accountId, snapshotId, operationId, order) => {
+        const s = get();
+        const now = today();
+        if (order !== 'included' && order !== 'after') return false;
+        const issue = ledger({ ...s, now }).reconciliation.find(row => row.kind === 'snapshot_order' &&
+          row.accountId === accountId && row.snapshotId === snapshotId && row.operationId === operationId);
+        if (!issue || issue.effect == null) return false;
+        set({ accountBook: { ...s.accountBook, snapshotReviews: [...s.accountBook.snapshotReviews ?? [], {
+          accountId, snapshotId, operationId, order, date: issue.date, effect: cents(issue.effect), at: nowIso(),
+        }] } });
+        return true;
+      },
+      dismissSnapshotEdit: (snapshotId, expenseId) => set(s => {
+        const pending = s.accountBook.expenseReconciliation;
+        if (!pending?.some(row => row.snapshotId === snapshotId && row.before.id === expenseId && !row.dismissedAt)) return {};
+        return { accountBook: { ...s.accountBook, expenseReconciliation: pending.map(row => row.snapshotId === snapshotId && row.before.id === expenseId && !row.dismissedAt
+          ? { ...row, dismissedAt: nowIso() } : row) } };
       }),
       updateExpense: (id, patch) => set(s => {
         const current = s.expenses.find(e => e.id === id);
@@ -710,6 +808,11 @@ export const useStore = create<State>()(
         if (!validAmount(next.amount) || next.amount <= 0 || !validDate(next.date) ||
             refunds.some(op => op.date < next.date || next.source !== current.source || cashAccount(next) !== cashAccount(current) || next.creditCard !== current.creditCard) ||
             refunds.reduce((sum, op) => sum + cents(op.amount), 0) > cents(next.amount)) return {};
+        if (cents(next.amount) !== cents(current.amount) || next.date !== current.date || next.source !== current.source ||
+            cashAccount(next) !== cashAccount(current) || next.creditCard !== current.creditCard || next.occurredAt !== current.occurredAt) {
+          const anchor = expenseSnapshot(s, current, today());
+          if (anchor?.snapshotId) return { accountBook: queueExpenseReview(s.accountBook, anchor.snapshotId, current, next, nowIso()) };
+        }
         const expenses = s.expenses.map(e => e.id === id ? next : e);
         return { expenses, accountBook: withExpenses({ ...s.accountBook,
           expenseChanges: [...(s.accountBook.expenseChanges ?? []), { at: nowIso(), before: current, after: next }] }, expenses) };
@@ -719,6 +822,8 @@ export const useStore = create<State>()(
             op.type === 'refund' && op.expenseId === id && op.status === 'confirmed'))) return {};
         const current = s.expenses.find(e => e.id === id);
         if (!current) return {};
+        const anchor = expenseSnapshot(s, current, today());
+        if (anchor?.snapshotId) return { accountBook: queueExpenseReview(s.accountBook, anchor.snapshotId, current, undefined, nowIso()) };
         const expenses = s.expenses.filter(e => e.id !== id);
         return { expenses, accountBook: withExpenses({ ...s.accountBook,
           expenseChanges: [...(s.accountBook.expenseChanges ?? []), { at: nowIso(), before: current }] }, expenses) };
@@ -838,7 +943,9 @@ export const useStore = create<State>()(
               debts = s.debts.map(d => (d.id === debt.id ? { ...patchDebt(d, prev.prevBalance!), closedOn: undefined } : d));
             }
           }
-          return { marks, accountBook, work, ...withSnapshot(debts, s.snapshots) };
+          const local = done && !details?.externalId && !details?.bankAt
+            ? accountBook.operations.filter(op => op.origin === 'manual' && !s.accountBook.operations.some(row => row.id === op.id)) : [];
+          return { marks, accountBook: recordAfterSnapshot(s, accountBook, local), work, ...withSnapshot(debts, s.snapshots) };
         });
       },
 
@@ -884,7 +991,7 @@ export const useStore = create<State>()(
         const operations = appendOperations(s.accountBook.operations, [op]);
         if (operations === s.accountBook.operations) return false;
         const marks = eventKey ? { ...s.marks, [eventKey]: { done: true, amount, at, paidDate: date } } : s.marks;
-        set({ marks, accountBook: { ...s.accountBook, operations } });
+        set({ marks, accountBook: recordAfterSnapshot(s, { ...s.accountBook, operations }, [op]) });
         return true;
       },
 
@@ -899,7 +1006,12 @@ export const useStore = create<State>()(
           s.saveOperation({ ...base, accountId: RESERVE_ACCOUNT, type: amount < 0 ? 'expense' : 'adjustment', fundingSource: 'unknown' });
         }
       },
-      setReserve: (balance, note) => set(s => ({ reserve: balance, reserveLog: [...s.reserveLog, { id: uid(), date: today(), at: nowIso(), abs: true, operationIds: operationIdsAt(s.accountBook, today()), amount: balance - s.reserve, note }] })),
+      setReserve: (balance, note) => set(s => {
+        const date = today(), at = nowIso();
+        return { reserve: balance, reserveLog: [...s.reserveLog, { id: uid(), date, abs: true,
+          operationIds: operationIdsAt(s.accountBook, date), capture: captureSnapshot(exchangeRevision(s), at, true, includedAuthorizationIds(s.accountBook.operations, date)),
+          snapshotAmount: balance, amount: balance - s.reserve, note }] };
+      }),
 
       addWish: w => set(s => ({ wishes: [...s.wishes, { ...w, id: uid(), createdAt: nowIso() }] })),
       resolveWish: (id, r) => set(s => ({ wishes: s.wishes.map(w => (w.id === id ? { ...w, resolved: r, resolvedAt: nowIso() } : w)) })),
@@ -910,12 +1022,24 @@ export const useStore = create<State>()(
         return exportBackup(pickData(get()));
       },
       importData: raw => {
-        const d = raw as Partial<Data> & { app?: string };
-        if (!d || d.app !== 'kurs' || !Array.isArray(d.debts) || !Array.isArray(d.expenses)) return false;
-        set(s => ({ ...EMPTY, ...pickData({ ...EMPTY, ...d } as Data), fixed: withIds(d.fixed ?? []),
+        if (!validNativeBackup(raw)) return false;
+        const d = raw;
+        const s = get();
+        const restored = { ...EMPTY, ...pickData({ ...EMPTY, ...d } as Data), fixed: withIds(d.fixed ?? []),
           accountBook: canonicalBook({ ...(d.accountBook ?? EMPTY_BOOK), paymentRouting: 'life' }, d.expenses!),
-          cardBalance: restoreCardTime(d.cardBalance ?? null, d.imports ?? []), ready: true, planCode: s.planCode,
-          settings: { ...DEFAULT_SETTINGS, ...d.settings, apiKey: s.settings.apiKey } }));
+          cardBalance: restoreLegacyCardBoundary(d.cardBalance ?? null, d.imports ?? []), ready: true, planCode: s.planCode,
+          settings: { ...DEFAULT_SETTINGS, ...d.settings, apiKey: s.settings.apiKey } };
+        let candidate: Data;
+        try {
+          candidate = normalizeJournalData(restored);
+          const check = buildExchange(candidate, today(), { short: true });
+          const week = check.status?.week as { limit?: number } | undefined;
+          const cash = ledger(candidate);
+          if (!Number.isFinite(check.status?.totalDebt) || !Number.isFinite(week?.limit) ||
+              [cash.card, cash.reserve, cash.totalCash, cash.lifeAvailable, ...cash.cashAccounts.map(account => account.expected)]
+                .some(amount => amount != null && !Number.isFinite(amount))) return false;
+        } catch { return false; }
+        set(candidate);
         return true;
       },
       reset: () => set({ ...EMPTY }),
@@ -924,26 +1048,45 @@ export const useStore = create<State>()(
     {
       name: FINANCE_KEY,
       version: FINANCE_SCHEMA,
-      skipHydration: typeof window !== 'undefined' && 'indexedDB' in window,
+      skipHydration: browserProfile || typeof window !== 'undefined' && 'indexedDB' in window,
       partialize: s => pickData(s),
-      storage: typeof window === 'undefined' ? undefined : createFinanceStorage<Data>(financeLocalStorage, prepareLegacyData, (before, after) => {
-        return dryRunFinanceMigration(before, today(), after).canCommit;
-      }, normalizeJournalData),
+      storage: typeof window === 'undefined' ? undefined : createFinanceStorage<Data>(financeLocalStorage, prepareLegacyData, verifyMigration, normalizeJournalData),
       merge: (persisted, current) => {
         const p = persisted as Partial<Data> | undefined;
-        return { ...current, ...p, cardBalance: restoreCardTime(p?.cardBalance ?? null, p?.imports ?? []), settings: { ...DEFAULT_SETTINGS, ...p?.settings } };
+        return { ...current, ...p, cardBalance: restoreLegacyCardBoundary(p?.cardBalance ?? null, p?.imports ?? []), settings: { ...DEFAULT_SETTINGS, ...p?.settings } };
       },
     },
+    liveJournal ? { database: liveJournal, runtime, seed: readOriginalProfile, legacy: legacySignature,
+      changed: () => journalNotifications?.postMessage('updated') } : undefined,
   ),
 );
 
 // расчёты плана (этапы, лимиты) читают цифры прямо из хранилища
-setPlanSource(() => useStore.getState().plan);
+setPlanSource(() => (runtime.draft?.() ?? useStore.getState()).plan);
+
+export async function runFinance<T>(action: FinanceCommand<State, T>, policy: 'current' | 'rebase' = 'current') {
+  if (runtime.execute) return runtime.execute(action, policy);
+  if (browserProfile) { reportFinanceStorageUnavailable(); throw new Error('IndexedDB is unavailable'); }
+  return action(useStore.getState(), useStore.setState, useStore.getState);
+}
+
+export async function legacyConflictBackup(): Promise<string | null> {
+  await loadFinanceArchives(window.localStorage);
+  const source = readOriginalProfile(true);
+  return source && exportBackup(source);
+}
 
 export async function openFinanceProfile(releaseSpace = true) {
   try {
     const local = window.localStorage;
+    if (runtime.load) {
+      // An already migrated profile does not depend on an old archived pointer remaining readable.
+      await loadFinanceArchives(local).catch(() => {});
+      await runtime.load();
+      return;
+    }
     await loadFinanceArchives(local);
+    if (browserProfile) { reportFinanceStorageUnavailable(); return; }
     await useStore.persist.rehydrate();
     if (!releaseSpace) return;
     // Keep the legacy profile in place whenever its older snapshots provide enough room.
@@ -958,6 +1101,11 @@ if (typeof window !== 'undefined' && window.addEventListener) {
   window.addEventListener('storage', event => {
     if (event.key === FINANCE_KEY || event.key === PREVIOUS_FINANCE_KEY || event.key === LEGACY_KEY) void openFinanceProfile(false);
   });
+  journalNotifications?.addEventListener('message', () => { void openFinanceProfile(false); });
+  if (browserProfile) {
+    window.addEventListener('pageshow', event => { if (event.persisted) void openFinanceProfile(false); });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void openFinanceProfile(false); });
+  }
 }
 
 function withIds(list: (Omit<FixedItem, 'id'> & { id?: string })[]): FixedItem[] {
@@ -969,6 +1117,35 @@ function pickData(s: Data): Data {
   return Object.fromEntries(keys.map(k => [k, s[k] ?? EMPTY[k]])) as unknown as Data;
 }
 
+function validNativeBackup(value: unknown): value is Partial<Data> & { app: 'kurs'; version: 1 | 2; debts: Debt[]; expenses: Expense[] } {
+  const record = (row: unknown) => !!row && typeof row === 'object' && !Array.isArray(row);
+  if (!record(value)) return false;
+  const d = value as Partial<Data> & { app?: string; version?: number };
+  if (d.app !== 'kurs' || (d.version !== 1 && d.version !== 2) || !validDate(d.asOf) || !validAmount(d.reserve) ||
+      d.version === 2 && (!validAmount(d.savings) || !record(d.closures)) || ![d.marks, d.overrides, d.settings].every(record) ||
+      ![d.fixed, d.incomes, d.oneOff, d.weeklyOverrides, d.reserveLog, d.snapshots].every(Array.isArray)) return false;
+  const modern = d.accountBook?.journalVersion != null || Object.hasOwn(d, 'exchangePatchIds');
+  if (modern && (Object.keys(EMPTY) as (keyof Data)[]).some(key => key !== 'planCode' &&
+      (!Object.hasOwn(d, key) || EMPTY[key] != null && d[key] == null))) return false;
+  if (d.reserveLog?.some(row => !row || !validDate(row.date) || !validAmount(row.amount) ||
+      row.snapshotAmount != null && !validAmount(row.snapshotAmount) || row.card != null && !validAmount(row.card))) return false;
+  if (d.checkups != null && (!Array.isArray(d.checkups) || d.checkups.some(row => !row || !validDate(row.date) ||
+      !validAmount(row.after?.card) || !validAmount(row.after?.reserve) || !validAmount(row.actual?.card) || !validAmount(row.actual?.reserve)))) return false;
+  if (d.plan != null && (!record(d.plan) || !Array.isArray(d.plan.phases) || !d.plan.phases.length || !record(d.plan.categories) ||
+      d.plan.phases.some(row => !row || !validAmount(row.weekly) || !validAmount(row.monthly)) ||
+      Object.values(d.plan.categories).some(row => !row || !validAmount(row.limit) || !validAmount(row.baseline)))) return false;
+  if (d.work && !validPayroll(d.work) || d.imports != null && (!Array.isArray(d.imports) || d.imports.some(row => !row || !record(row.snapshot))) ||
+      d.exchangePatchIds != null && (!Array.isArray(d.exchangePatchIds) || !d.accountBook)) return false;
+  if (!Array.isArray(d.expenses) || !Array.isArray(d.debts) || d.expenses.some(row => !row || typeof row.id !== 'string' ||
+      !row.id || !validDate(row.date) || !validAmount(row.amount) || row.amount <= 0) ||
+      d.debts.some(row => !row || typeof row.id !== 'string' || !row.id || !validAmount(row.balance) || !record(row.rule))) return false;
+  const book = d.accountBook;
+  return (!d.cardBalance || validBankBalance(d.cardBalance)) && (!book || Array.isArray(book.accounts) && Array.isArray(book.operations) &&
+    [book.splitPlans, book.splitDebits].every(Array.isArray) && record(book.paymentAccounts) &&
+    book.operations.every(row => row && (row.legacy || row.legacyExpense ? typeof row.id === 'string' && validDate(row.date) && validAmount(row.amount) : validOperation(row))) &&
+    new Set(book.operations.map(row => row.id)).size === book.operations.length);
+}
+
 function prepareLegacyData(value: unknown, version: number): Data {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid legacy state');
   const data = value as Partial<Data>;
@@ -978,7 +1155,7 @@ function prepareLegacyData(value: unknown, version: number): Data {
   const accountBook = version < 9 ? { ...book, paymentRouting: 'life' as const } : book;
   return pickData({ ...EMPTY, ...data, expenses,
     fixed: withIds(data.fixed ?? []), accountBook: version === 8 ? withExpenses(accountBook, expenses) : accountBook,
-    cardBalance: restoreCardTime(data.cardBalance ?? null, data.imports ?? []),
+    cardBalance: restoreLegacyCardBoundary(data.cardBalance ?? null, data.imports ?? []),
     settings: { ...DEFAULT_SETTINGS, ...data.settings } });
 }
 

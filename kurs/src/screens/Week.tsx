@@ -154,20 +154,23 @@ export function Week() {
   const quickSaving = useRef(false);
   const quick = useMemo(() => quickSpends(expenses, now).slice(0, 3), [expenses, now]);
   const ySet = useMemo(() => (expenses.some(e => e.date === now) ? [] : yesterdaySet(expenses, now)), [expenses, now]);
-  const spendQuick = (q: QuickSpend, el: Element) => {
+  const spendQuick = async (q: QuickSpend, el: Element) => {
     const st = useStore.getState();
     const source = DEFAULT_SPEND_SOURCE;
     const effect = spendEffect({ ...st, expenses }, { amount: q.amount, source, date: now, now, reserve: led.reserve, lifeAvailable: led.lifeAvailable, liquidityCap: horizon.available, budgetOnly: provisional });
-    withUndo(`${q.note ?? CATEGORY[q.category].short}, ${rub(q.amount)}. ${effect.text}`, () => st.addExpenses([{ date: now, amount: q.amount, category: q.category, note: q.note, source, origin: 'manual' }]));
+    const saved = await withUndo(`${q.note ?? CATEGORY[q.category].short}, ${rub(q.amount)}. ${effect.text}`, state => state.addExpenses([{ date: now, amount: q.amount, category: q.category, note: q.note, source, origin: 'manual' }]), 'rebase');
+    if (!saved) return false;
     haptic('success');
     flyCoin(el, CAT_COLOR[q.category]);
+    return true;
   };
-  const repeatYesterday = (el: Element) => {
-    const st = useStore.getState();
-    withUndo(`Как вчера: ${ySet.length} ${plural(ySet.length, 'трата', 'траты', 'трат')} на ${rub(ySet.reduce((t, e) => t + e.amount, 0))}`,
-      () => st.addExpenses(ySet.map(e => ({ date: now, amount: e.amount, category: e.category, note: e.note, source: e.source, origin: 'manual' as const, creditCard: e.creditCard, accountId: e.accountId }))));
+  const repeatYesterday = async (el: Element) => {
+    const saved = await withUndo(`Как вчера: ${ySet.length} ${plural(ySet.length, 'трата', 'траты', 'трат')} на ${rub(ySet.reduce((t, e) => t + e.amount, 0))}`,
+      state => state.addExpenses(ySet.map(e => ({ date: now, amount: e.amount, category: e.category, note: e.note, source: e.source, origin: 'manual' as const, creditCard: e.creditCard, accountId: e.accountId }))));
+    if (!saved) return false;
     haptic('success');
     flyCoin(el);
+    return true;
   };
   return (
     <div className="nv-today-view relative">
@@ -247,12 +250,12 @@ export function Week() {
             : <ul className="divide-y divide-line">{ySet.map(row => <li key={row.id} className="flex min-h-10 items-center justify-between gap-2 text-sm">
               <span>{row.note ?? CATEGORY[row.category].short}</span><Money value={row.amount} kopecks />
             </li>)}</ul>}
-          <PrimaryButton onClick={() => {
+          <PrimaryButton onClick={async () => {
             if (quickSaving.current) return;
             quickSaving.current = true;
-            if (confirmation.quick) spendQuick(confirmation.quick, confirmation.anchor);
-            else repeatYesterday(confirmation.anchor);
-            confirm(null);
+            const saved = confirmation.quick ? await spendQuick(confirmation.quick, confirmation.anchor) : await repeatYesterday(confirmation.anchor);
+            quickSaving.current = false;
+            if (saved) confirm(null);
           }}>Записать <Money value={confirmation.quick?.amount ?? ySet.reduce((sum, row) => sum + row.amount, 0)} kopecks /></PrimaryButton>
         </div>}
       </Sheet>

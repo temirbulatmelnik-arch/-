@@ -1,0 +1,32 @@
+name: Kurs Engineering Harness
+
+on:
+  push:
+    branches: [codex/kurs-engineering-harness]
+  pull_request:
+    branches: [claude/plugin-marketplace-ecc-add-7184im]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kurs-quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: kurs/package-lock.json
+      - name: Kurs quality gate
+        working-directory: kurs
+        run: npm ci && node tools/engineering/quality-gate.mjs
+      - name: Kurs browser regressions
+        uses: ./.github/actions/kurs-browser-tests

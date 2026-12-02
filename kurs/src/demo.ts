@@ -3,14 +3,14 @@
 import { canonicalBook } from './domain/accounts';
 import { addDays, monthKey, today, weekStart } from './domain/dates';
 import type { Debt, Expense, PlanSeed } from './domain/types';
-import { useStore } from './store/store';
+import { useStore, type State } from './store/store';
+import { commitFinance } from './store/ui';
 
 const d = (p: Partial<Debt> & Pick<Debt, 'id' | 'name' | 'short' | 'kind' | 'balance' | 'rule' | 'order'>): Debt => ({
   startBalance: p.balance * 1.08, rate: 0.35, dueDay: 15, frozen: p.kind === 'card', closed: false, ...p,
 });
 
-export function loadDemoWork() {
-  const state = useStore.getState();
+function setDemoWork(state: State) {
   if (state.work) return;
   const now = today();
   const from = addDays(now, -45);
@@ -24,9 +24,12 @@ export function loadDemoWork() {
   });
 }
 
-export function startDemo() {
-  const s = useStore.getState();
-  if (s.ready) return;
+export async function loadDemoWork() {
+  await commitFinance(setDemoWork);
+}
+
+export async function startDemo() {
+  if (useStore.getState().ready) return;
   const now = today();
   const month = monthKey(now);
   const mon = weekStart(now);
@@ -80,8 +83,6 @@ export function startDemo() {
     ],
     strategy: [{ title: 'Почему такой порядок', text: 'Сначала самые дорогие долги: каждый рубль в них экономит больше процентов.\n\n- Рассрочка без процентов — по графику\n- Альфа под 60% — премией, как только хватит\n- Дальше Сплит и Т-Банк, потом Сбер' }],
   };
-  s.loadSeed(seed);
-  loadDemoWork();
   // траты этой и прошлой недели — чтобы экраны были живыми
   const spends: [number, number, Expense['category'], string][] = [
     [-9, 1840, 'groceries', 'Пятёрочка'], [-8, 420, 'work', 'Столовая'], [-8, 95, 'transport', 'Метро'], [-7, 2600, 'fun', 'Кафе с друзьями'],
@@ -95,12 +96,17 @@ export function startDemo() {
   // сегодня — пара трат, чтобы кольцо дня было не полным
   expenses.push({ id: 'demo-t1', date: now, amount: 95, category: 'transport', note: 'Метро', source: 'life', origin: 'manual', createdAt: `${now}T08:10:00.000Z` });
   expenses.push({ id: 'demo-t2', date: now, amount: 340, category: 'work', note: 'Обед', source: 'life', origin: 'manual', createdAt: `${now}T13:20:00.000Z` });
-  useStore.setState({
-    expenses,
-    accountBook: canonicalBook(useStore.getState().accountBook, expenses),
-    cardBalance: { amount: 6200, date: now, source: 'manual', at: `${now}T07:00:00.000Z` },
-    bridge: { card: 'sber', cap: 8000, repayBy: addDays(now, 75), repayNote: 'годовой премией', weeks: [
-      { monday: mon, fromReserve: 5000, fromCredit: 4000 }, { monday: addDays(mon, 7), fromReserve: 5500, fromCredit: 3500 },
-    ] },
+  await commitFinance((state, setState, read) => {
+    if (state.ready) return;
+    state.loadSeed(seed);
+    setDemoWork(read());
+    setState({
+      expenses,
+      accountBook: canonicalBook(read().accountBook, expenses),
+      cardBalance: { amount: 6200, date: now, source: 'manual', at: `${now}T07:00:00.000Z` },
+      bridge: { card: 'sber', cap: 8000, repayBy: addDays(now, 75), repayNote: 'годовой премией', weeks: [
+        { monday: mon, fromReserve: 5000, fromCredit: 4000 }, { monday: addDays(mon, 7), fromReserve: 5500, fromCredit: 3500 },
+      ] },
+    });
   });
 }

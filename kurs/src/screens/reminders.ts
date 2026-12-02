@@ -5,7 +5,7 @@ import { buildIcs, calendarTest, downloadFile } from '../domain/ics';
 import { LIFE_ACCOUNT } from '../domain/accounts';
 import { ledger } from '../domain/ledger';
 import { useStore } from '../store/store';
-import { toast } from '../store/ui';
+import { toast, writeFinance } from '../store/ui';
 
 async function shareCalendar(name: string, ics: string) {
   const files = [new File([ics], name, { type: 'text/calendar' })];
@@ -28,8 +28,7 @@ export async function exportCalendar(months = 6) {
   const ics = buildIcs(events, { baseUrl: new URL('./', location.href).href, hideAmounts: s.settings.hideAmounts, remindDays: s.settings.remindDays, time: s.settings.remindTime,
     preparation: { time: DEFAULT_PREPARATION_TIME, groups, sweepOn: led.pendingSweepToReserve[LIFE_ACCOUNT] > 0 ? nextSweepReminder(clock) : undefined } });
   if (!await shareCalendar('kurs-platezhi.ics', ics)) return;
-  s.setSettings({ lastIcsAt: new Date().toISOString() });
-  toast('Импортируйте файл в отдельный календарь «Курс»');
+  if (await writeFinance('setSettings', { lastIcsAt: new Date().toISOString() })) toast('Импортируйте файл в отдельный календарь «Курс»');
 }
 
 export async function exportCalendarTest() {

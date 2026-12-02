@@ -3,13 +3,15 @@ import { accountMovement, cashAccount, LIFE_ACCOUNT } from '../domain/accounts';
 import { useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { AmountInput, Field, Money, PrimaryButton, SecondaryButton, Segmented, Sheet } from '../components/ui';
+import { SnapshotReview } from '../components/SnapshotReview';
 import { useCoverage } from '../components/Coverage';
 import { NARROW } from '../domain/coverage';
 import { addDays, dayMonth, ddmm, today } from '../domain/dates';
+import { exchangeRevision } from '../domain/exchange';
 import { parseAmount } from '../domain/money';
 import { useLedger } from './Checkup';
 import { useStore } from '../store/store';
-import { toast, useUi } from '../store/ui';
+import { commitFinance, toast, useUi, writeFinance } from '../store/ui';
 
 export function CardSheet() {
   const open = useUi(s => s.card);
@@ -22,7 +24,8 @@ export function CardSheet() {
 }
 
 function CardBody({ onClose }: { onClose: () => void }) {
-  const [cardBalance, setCardBalance] = useStore(useShallow(s => [s.cardBalance, s.setCardBalance] as const));
+  const cardBalance = useStore(s => s.cardBalance);
+  const [snapshotRevision] = useState(() => exchangeRevision(useStore.getState()));
   const [amount, setAmount] = useState(cardBalance ? String(cardBalance.amount) : '');
   const [date, setDate] = useState(today());
   const value = parseAmount(amount);
@@ -34,7 +37,7 @@ function CardBody({ onClose }: { onClose: () => void }) {
   const [selected, select] = useState<string | null>(null);
   const [budgetScope, setBudgetScope] = useState<'weekly' | 'separate' | 'unknown'>('unknown');
   const expenses = useStore(s => s.expenses);
-  const reviews = led.reconciliation.filter(issue => issue.accountId === LIFE_ACCOUNT);
+  const reviews = led.reconciliation.filter(issue => issue.accountId === LIFE_ACCOUNT && (issue.kind === 'possible_duplicate' || issue.kind === 'unknown_funding'));
   const candidates = [...expenses.filter(row => row.date === date && cashAccount(row) === LIFE_ACCOUNT),
     ...book.operations.filter(row => !row.legacyExpense && row.date === date && accountMovement(row, LIFE_ACCOUNT))];
 
@@ -45,17 +48,17 @@ function CardBody({ onClose }: { onClose: () => void }) {
   return (
     <div className="space-y-4 pt-1">
       <div className="card space-y-2 p-4 text-[14px]">
-        <div className="flex justify-between gap-2"><span>На карте по учёту</span>{led.card == null ? 'Уточнить' : <Money value={led.card} kopecks />}</div>
-        {cardBalance && <div className="flex justify-between gap-2"><span>Сверено в банке {ddmm(cardBalance.date)}</span><Money value={cardBalance.amount} kopecks /></div>}
-        {cardBalance && led.card != null && led.card !== cardBalance.amount && <div className="flex justify-between gap-2"><span>Изменение после снимка</span><Money value={led.card - cardBalance.amount} kopecks sign /></div>}
+        <div className="flex justify-between gap-2"><span>На карте по учёту</span>{led.card == null ? 'Уточнить' : <Money value={led.card} kopecks approx={led.reconciliation.some(issue => issue.accountId === LIFE_ACCOUNT && issue.kind === 'snapshot_order')} />}</div>
+        {led.cardFrom && <div className="flex justify-between gap-2"><span>Сверено в банке {ddmm(led.cardFrom.date)}</span><Money value={led.cardFrom.amount} kopecks /></div>}
+        {led.cardFrom && led.card != null && led.card !== led.cardFrom.amount && <div className="flex justify-between gap-2"><span>Изменение после снимка</span><Money value={led.card - led.cardFrom.amount} kopecks sign /></div>}
         {led.heldOnCard > 0 && <div className="flex justify-between gap-2"><span>Под платежи</span><Money value={led.heldOnCard} kopecks /></div>}
         {led.incomeOnCard > 0 && <div className="flex justify-between gap-2"><span>Ожидает перевода в резерв</span><Money value={led.incomeOnCard} kopecks /></div>}
         {led.unassignedOnCard > 0 && <div className="flex justify-between gap-2"><span>Требует сверки назначения</span><Money value={led.unassignedOnCard} kopecks /></div>}
       </div>
       {led.cardPosted != null && led.cardPosted !== led.card && <p className="text-[13px] text-muted">Проведённый остаток <Money value={led.cardPosted} kopecks /></p>}
+      <SnapshotReview ledger={led} accountId={LIFE_ACCOUNT} />
       {reviews.length > 0 && <section aria-label="Требуется сверка" className="card space-y-2 p-3 text-[13px]">
         <div className="font-medium">Требуется сверка</div>
-        {reviews.some(issue => issue.kind === 'snapshot_order') && <p className="text-muted">У части операций время списания в день банковского снимка неизвестно. При новой сверке проверьте, какие из них вошли в остаток.</p>}
         {reviews.filter(issue => issue.kind === 'possible_duplicate').map(issue => {
           const expense = expenses.find(row => row.id === issue.relatedId);
           const confirmed = selected === issue.operationId;
@@ -67,8 +70,8 @@ function CardBody({ onClose }: { onClose: () => void }) {
                   <option value="unknown">Уточню позже</option><option value="weekly">Из недельных денег</option><option value="separate">Оплачено отдельно</option>
                 </select>
               </label>
-              <SecondaryButton onClick={() => {
-                if (issue.relatedId && useStore.getState().linkPaymentExpense(issue.operationId, issue.relatedId, budgetScope)) {
+              <SecondaryButton onClick={async () => {
+                if (issue.relatedId && await writeFinance('linkPaymentExpense', issue.operationId, issue.relatedId, budgetScope)) {
                   toast('Записи связаны'); select(null);
                 }
               }}>Подтверждаю одно списание с карты</SecondaryButton>
@@ -97,8 +100,17 @@ function CardBody({ onClose }: { onClose: () => void }) {
           </label>)}
         </div>}
       </details>
-      <PrimaryButton onClick={() => { setCardBalance({ amount: value!, date, kind: pointType, reason: pointReason.trim() || undefined,
-        excludedIds: excluded, source: 'manual' }); toast('Остаток обновлён'); onClose(); }} disabled={value == null}>Сохранить</PrimaryButton>
+      <PrimaryButton onClick={async () => {
+        const saved = await commitFinance(state => {
+          if (exchangeRevision(state) !== snapshotRevision) return false;
+          state.setCardBalance({ amount: value!, date, kind: pointType, reason: pointReason.trim() || undefined,
+            excludedIds: excluded, source: 'manual' });
+          return true;
+        });
+        if (!saved) return;
+        if (!saved.value) { toast('Данные изменились. Откройте сверку заново и проверьте остаток'); return; }
+        toast('Остаток обновлён'); onClose();
+      }} disabled={value == null}>Сохранить</PrimaryButton>
 
       {(s || low) && (
         <p className={`rounded-xl px-3 py-2.5 text-[13px] leading-snug ${s ? 'bg-neg/10 text-neg' : low && low.balance < NARROW ? 'bg-warn/10 text-warn' : 'bg-surface-2 text-muted'}`}>
@@ -123,7 +135,7 @@ export function SavingsSheet() {
 }
 
 function SavingsBody() {
-  const [savings, log, closures, moveSavings] = useStore(useShallow(s => [s.savings, s.savingsLog, s.closures, s.moveSavings] as const));
+  const [savings, log, closures] = useStore(useShallow(s => [s.savings, s.savingsLog, s.closures] as const));
   const [mode, setMode] = useState<'in' | 'out'>('out');
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
@@ -142,7 +154,10 @@ function SavingsBody() {
         <Segmented value={mode} onChange={setMode} options={[{ id: 'out', label: 'Потратил' }, { id: 'in', label: 'Положил' }]} />
         <AmountInput value={amount} onChange={setAmount} size="md" />
         <input value={note} onChange={e => setNote(e.target.value)} placeholder={mode === 'out' ? 'На что (например, досрочно в долг)' : 'Откуда'} className="field" />
-        <PrimaryButton tone="ink" disabled={value <= 0} onClick={() => { moveSavings(mode === 'in' ? value : -value, note.trim() || (mode === 'in' ? 'Пополнение' : 'Списание')); setAmount(''); setNote(''); toast('Сохранено'); }}>Сохранить</PrimaryButton>
+        <PrimaryButton tone="ink" disabled={value <= 0} onClick={async () => {
+          if (!await writeFinance('moveSavings', mode === 'in' ? value : -value, note.trim() || (mode === 'in' ? 'Пополнение' : 'Списание'))) return;
+          setAmount(''); setNote(''); toast('Сохранено');
+        }}>Сохранить</PrimaryButton>
       </div>
 
       {weeks.length > 0 && (

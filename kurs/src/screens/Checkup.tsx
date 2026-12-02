@@ -17,7 +17,8 @@ import type { Debt } from '../domain/types';
 import { weekReport } from '../domain/weekly';
 import { useStore } from '../store/store';
 import { salute } from '../store/events';
-import { toast, useCal, useMoscowClock, useUi } from '../store/ui';
+import { commitFinance, toast, useCal, useMoscowClock, useUi, writeFinance } from '../store/ui';
+import { exchangeRevision } from '../domain/exchange';
 
 /** учёт по счетам: что должно быть в банке сейчас */
 export function useLedger(): Ledger {
@@ -70,6 +71,7 @@ export function CheckupSheet() {
 }
 
 function Body({ monday }: { monday: string }) {
+  const [snapshotRevision] = useState(() => exchangeRevision(useStore.getState()));
   const [expenses, debts, overrides, bridge, marks, closures, checkups] = useStore(useShallow(s =>
     [s.expenses, s.debts, s.weeklyOverrides, s.bridge, s.marks, s.closures, s.checkups] as const));
   const set = useUi(s => s.set);
@@ -113,7 +115,7 @@ function Body({ monday }: { monday: string }) {
   const addSpend = (amount: number, source: 'life' | 'credit', creditCard?: string) =>
     set({ add: { amount: Math.round(amount * 100) / 100, source, date: addDays(monday, 6) > today() ? today() : addDays(monday, 6), creditCard: source === 'credit' ? creditCard : undefined } });
 
-  const save = (transfer: boolean) => {
+  const save = async (transfer: boolean) => {
     if (!ready) return;
     const topUp = transfer && plan.topUp > 0 ? sentV : 0;
     if (topUp > reserveV!) { toast('В резерве недостаточно денег'); return; }
@@ -121,13 +123,19 @@ function Body({ monday }: { monday: string }) {
     const r = weekReport(expenses, debts, overrides, monday, bridge);
     if (topUp && round(topUp) !== plan.topUp) { toast('Укажите рассчитанное пополнение. Если фактическая сумма отличается, сначала сверяйте остатки без перевода.'); return; }
     const previous = useStore.getState().checkups.at(-1)?.id;
-    useStore.getState().checkup({
-      monday,
-      expected: { card: led.card, reserve: round(led.reserve), credit: bridgeCard ? bridgeCard.expected : null },
-      actual: { card: cardV!, reserve: reserveV!, credit: bridgeCard ? debtOf(bridgeCard, entryOf(bridgeCard.debt.id)) : null },
-      topUp, toReserve, creditCard: bridgeCard?.debt.id,
-      ...(otherCards.length ? { cards: otherCards.map(c => ({ id: c.debt.id, expected: c.expected, actual: debtOf(c, entryOf(c.debt.id))! })) } : {}),
-    }, transfer ? { monday, limit: r.limit, spent: r.spent, left: r.left, transferred: 0 } : null);
+    const saved = await commitFinance(state => {
+      if (exchangeRevision(state) !== snapshotRevision) return false;
+      state.checkup({
+        monday,
+        expected: { card: led.card, reserve: round(led.reserve), credit: bridgeCard ? bridgeCard.expected : null },
+        actual: { card: cardV!, reserve: reserveV!, credit: bridgeCard ? debtOf(bridgeCard, entryOf(bridgeCard.debt.id)) : null },
+        topUp, toReserve, creditCard: bridgeCard?.debt.id,
+        ...(otherCards.length ? { cards: otherCards.map(c => ({ id: c.debt.id, expected: c.expected, actual: debtOf(c, entryOf(c.debt.id))! })) } : {}),
+      }, transfer ? { monday, limit: r.limit, spent: r.spent, left: r.left, transferred: 0 } : null);
+      return true;
+    });
+    if (!saved) return;
+    if (!saved.value) { toast('Данные изменились. Откройте сверку заново и проверьте остатки'); return; }
     if (useStore.getState().checkups.at(-1)?.id === previous) { toast('Проверьте суммы и остатки по выписке'); return; }
     toast(transfer ? (closures[monday] ? 'Сверка сохранена' : 'Сверка сохранена, неделя закрыта') : 'Остатки сохранены, перевод — позже');
     // неделя закрыта в плюс — маленький салют
@@ -333,9 +341,9 @@ function LimitLine({ debt }: { debt: Debt }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState('');
   const value = parseAmount(text);
-  const save = () => {
+  const save = async () => {
     if (value == null || value <= 0) return;
-    useStore.getState().updateDebt(debt.id, { limit: round(value) });
+    if (!await writeFinance('updateDebt', debt.id, { limit: round(value) })) return;
     setEditing(false);
     toast(`Лимит ${debt.short}: ${num(value)} ₽`);
   };

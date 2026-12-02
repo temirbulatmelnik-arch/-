@@ -10,13 +10,14 @@ import { haptic } from '../components/haptics';
 import { AmountInput, CAT_COLOR, CATEGORY_ICON, Money, PrimaryButton, SecondaryButton, Sheet } from '../components/ui';
 import { activeBridge, bridgeState } from '../domain/bridge';
 import { dayMonth, today } from '../domain/dates';
+import { exchangeRevision } from '../domain/exchange';
 import { parseAmount, rub } from '../domain/money';
 import { BIG_PURCHASE, CATEGORIES, CATEGORY } from '../domain/plan';
 import { DEFAULT_SPEND_SOURCE, SOURCE_LABEL, SOURCES, spendEffect, type SpendEffect } from '../domain/sources';
 import { guessCategory, parseSpoken } from '../domain/spoken';
 import type { CategoryId, Expense, Source } from '../domain/types';
 import { useStore } from '../store/store';
-import { toast, useBudgetExpenses, useUi, withUndo, type AddPrefill } from '../store/ui';
+import { commitFinance, toast, useBudgetExpenses, useUi, withUndo, writeFinance, type AddPrefill } from '../store/ui';
 import { useCoverage } from '../components/Coverage';
 import { horizonUnverified } from '../domain/financialView';
 import { positionBeforeIncome } from '../domain/coverage';
@@ -35,11 +36,14 @@ const editable = 'textarea, select, [contenteditable="true"], input:not([readonl
 
 export function AddExpenseSheet() {
   const prefill = useUi(s => s.add);
-  const set = useUi(s => s.set);
-  const close = () => set({ add: null });
+  const formRevision = useUi(s => s.addFormRevision);
+  const close = () => {
+    const ui = useUi.getState();
+    if (ui.addFormRevision === formRevision) ui.set({ add: null });
+  };
   return (
     <Sheet bare open={!!prefill} onClose={close} title={prefill?.edit ? 'Трата' : 'Новая операция'}>
-      {prefill && <Form key={prefill.edit?.id ?? prefill.wishId ?? 'new'} p={prefill} onDone={close} />}
+      {prefill && <Form key={formRevision} p={prefill} onDone={close} />}
     </Sheet>
   );
 }
@@ -47,7 +51,7 @@ export function AddExpenseSheet() {
 // prefill приходит пропсом: во время анимации закрытия в состоянии уже null
 function Form({ p, onDone }: { p: AddPrefill; onDone: () => void }) {
   const store = useStore.getState();
-  const edit = p.edit ? store.expenses.find(e => e.id === p.edit!.id) ?? p.edit : undefined;
+  const [edit] = useState(() => p.edit ? store.expenses.find(e => e.id === p.edit!.id) ?? p.edit : undefined);
   const [amount, setAmount] = useState(String(edit?.amount ?? p.amount ?? '').replace('.', ','));
   const recent = store.expenses.filter(item => item.source === 'life' && item.budgetScope !== 'separate').at(-1)?.category;
   const [category, setCategory] = useState<CategoryId | null>(edit?.category ?? p.category ?? recent ?? null);
@@ -60,6 +64,9 @@ function Form({ p, onDone }: { p: AddPrefill; onDone: () => void }) {
   const [card, setCard] = useState(edit?.creditCard ?? p.creditCard ?? '');
   const [account, setAccount] = useState(edit?.accountId ?? LIFE_ACCOUNT);
   const [funding, setFunding] = useState<NonNullable<Expense['fundingSource']>>(edit?.fundingSource ?? 'unknown');
+  const [snapshotChoice, setSnapshotChoice] = useState<{ timing: 'after' | 'included' | 'unknown'; date: string; source: Source; account: string; revision: string }>();
+  const snapshotTiming = snapshotChoice?.date === date && snapshotChoice.source === source && snapshotChoice.account === account
+    ? snapshotChoice.timing : 'after';
   const [scope, setScope] = useState<Expense['budgetScope']>(edit?.budgetScope);
   const cashAccounts = useStore(s => s.accountBook.accounts);
   const expenses = useBudgetExpenses();
@@ -125,7 +132,7 @@ function Form({ p, onDone }: { p: AddPrefill; onDone: () => void }) {
     category: category ?? undefined, budgetOnly, budgetScope: scope, accountId: source === 'life' ? account : undefined,
   }), [expenses, debts, weeklyOverrides, bridge, value, source, date, led.reserve, led.lifeAvailable, liquidityCap, budgetOnly, edit?.id, card, category, account, scope]);
 
-  const save = () => {
+  const save = async () => {
     const src = source;
     if (!valid || saving.current) return;
     if (src === 'credit' && !card) { setSource(src); toast('Выберите кредитную карту'); return; }
@@ -133,17 +140,35 @@ function Form({ p, onDone }: { p: AddPrefill; onDone: () => void }) {
     const item = { date, amount: value, category: category!, note: noteText() || undefined, source: src, origin: 'manual' as const, creditCard: src === 'credit' ? card : undefined, accountId: src === 'life' && account !== LIFE_ACCOUNT ? account : undefined,
       fundingSource: src === 'credit' ? 'borrowed' as const : funding, budgetScope: scope };
     saving.current = true;
-    withUndo(`Записано. ${effect.text}`, () => {
-      if (edit) store.updateExpense(edit.id, item);
-      else store.addExpenses([item]);
-    });
+    let staleExpense = false;
+    let staleSnapshot = false;
+    const saved = await withUndo(`Записано. ${effect.text}`, state => {
+      if (edit) {
+        staleExpense = JSON.stringify(state.expenses.find(row => row.id === edit.id)) !== JSON.stringify(edit);
+        if (!staleExpense) state.updateExpense(edit.id, item);
+      } else {
+        if (p.wishId && state.wishes.find(wish => wish.id === p.wishId)?.resolved) return;
+        staleSnapshot = snapshotTiming !== 'after' && exchangeRevision(state) !== snapshotChoice?.revision;
+        if (staleSnapshot) return;
+        state.addExpenses([item], snapshotTiming);
+        if (p.wishId) state.resolveWish(p.wishId, 'bought');
+      }
+    }, edit || p.wishId || snapshotTiming !== 'after' ? 'current' : 'rebase');
+    saving.current = false;
+    if (!saved) {
+      if (staleExpense) toast('Расход изменился в другом окне. Откройте его заново');
+      else if (staleSnapshot) toast('Данные изменились. Проверьте остаток и выберите порядок заново');
+      else if (edit && useStore.getState().accountBook.expenseReconciliation?.some(row => row.before.id === edit.id && !row.dismissedAt)) {
+        toast('Изменение суммы, даты или счёта требует сверки');
+      }
+      return;
+    }
     haptic('success');
-    if (p.wishId) store.resolveWish(p.wishId, 'bought');
     onDone();
   };
 
-  const pause = () => {
-    store.addWish({ title: noteText() || CATEGORY[category!].short, amount: value, category: category! });
+  const pause = async () => {
+    if (!await writeFinance('addWish', { title: noteText() || CATEGORY[category!].short, amount: value, category: category! })) return;
     toast('Отложено на 48 часов. Напомню на главном экране');
     onDone();
   };
@@ -249,6 +274,16 @@ function Form({ p, onDone }: { p: AddPrefill; onDone: () => void }) {
         <label className="block text-[13px]">Дата расхода
           <input type="date" value={date} max={now} onChange={e => setDate(e.target.value || now)} className="field mt-1" />
         </label>
+        {!edit && source !== 'credit' && date === now && (source === 'reserve' ? led.reserveFrom?.date === date :
+          account === LIFE_ACCOUNT ? led.cardFrom?.date === date : led.cashAccounts.some(row => row.id === account && row.balance?.date === date)) &&
+          <label className="block text-[13px]">Расход и банковская сверка
+            <select className="field mt-1" value={snapshotTiming} onChange={e => setSnapshotChoice({ timing: e.target.value as typeof snapshotTiming,
+              date, source, account, revision: exchangeRevision(useStore.getState()) })}>
+              <option value="after">Новая трата после сверки</option>
+              <option value="included">Уже в банковском остатке</option>
+              <option value="unknown">Уточню по выписке</option>
+            </select>
+          </label>}
       </div>}
       {/* когда и что купили */}
       {advanced && <div className="flex items-center gap-2">
@@ -273,7 +308,17 @@ function Form({ p, onDone }: { p: AddPrefill; onDone: () => void }) {
       </div>
 
       {edit && (
-        <SecondaryButton onClick={() => { store.removeExpense(edit.id); toast('Трата удалена'); onDone(); }} className="w-full text-neg">
+        <SecondaryButton onClick={async () => {
+          const saved = await commitFinance(state => {
+            if (JSON.stringify(state.expenses.find(row => row.id === edit.id)) !== JSON.stringify(edit)) return false;
+            state.removeExpense(edit.id);
+            return true;
+          });
+          if (!saved) return;
+          if (!saved.value) { toast('Расход изменился в другом окне. Откройте его заново'); return; }
+          toast(useStore.getState().expenses.some(row => row.id === edit.id) ? 'Удаление требует сверки' : 'Трата удалена');
+          onDone();
+        }} className="w-full text-neg">
           <Trash2 size={16} strokeWidth={1.5} /> Удалить
         </SecondaryButton>
       )}

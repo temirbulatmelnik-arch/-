@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { checkForInstalledUpdate } from '../install/update';
 import type { FinanceStorageProblem } from '../store/financeStorage';
-import { currentLegacyFile, migrationBackupFile, useStore } from '../store/store';
+import { currentLegacyFile, legacyConflictBackup, migrationBackupFile, useStore } from '../store/store';
 import { useUi } from '../store/ui';
 
 const messages: Record<FinanceStorageProblem, string> = {
@@ -11,6 +11,7 @@ const messages: Record<FinanceStorageProblem, string> = {
   'other-version': 'Запись создана другой версией «Курса». Проверьте обновление приложения.',
   archive: 'Браузер пока не смог прочитать локальный архив. Повторите проверку или сохраните доступную копию.',
   storage: 'Браузер не смог открыть или записать хранилище приложения.',
+  'legacy-conflict': 'Старая версия изменила профиль после обновления. Обе версии данных сохранены. Скачайте обе копии для сверки.',
 };
 
 function fromFirstReadable(readers: (() => string | null)[]) {
@@ -25,6 +26,7 @@ function fromFirstReadable(readers: (() => string | null)[]) {
 
 export function StorageRecovery({ problem, ready }: { problem: FinanceStorageProblem; ready: boolean }) {
   const updateReady = useUi(s => s.pwaUpdateReady);
+  const updateWaiting = useUi(s => s.pwaUpdateWaiting);
   const [checking, setChecking] = useState(false);
   const [copy, setCopy] = useState<{ href: string; name: string }>();
   const [copyStatus, setCopyStatus] = useState('');
@@ -41,7 +43,8 @@ export function StorageRecovery({ problem, ready }: { problem: FinanceStoragePro
   const save = async (oldVersion = false) => {
     const readers = [currentLegacyFile, migrationBackupFile];
     if (ready && !oldVersion) readers.unshift(() => useStore.getState().exportData());
-    const data = fromFirstReadable(readers);
+    const data = oldVersion && problem === 'legacy-conflict' ? await legacyConflictBackup().catch(() => null)
+      : fromFirstReadable(problem === 'legacy-conflict' ? readers.slice(0, ready ? 1 : 0) : readers);
     if (!data) { setCopyStatus('Копия пока недоступна в этом окне.'); return; }
 
     const name = oldVersion ? 'kurs-staraya-versiya.json' : 'kurs-lokalnaya-kopiya.json';
@@ -57,11 +60,12 @@ export function StorageRecovery({ problem, ready }: { problem: FinanceStoragePro
     <h1 className="text-xl font-semibold">Нужно проверить данные</h1>
     <p>{messages[problem]}</p>
     <p className="text-sm text-muted">Курс {__APP_VERSION__} · код проверки {problem}</p>
+    {updateWaiting && <p>Обновление скачано. Закройте окна «Курса» и приложение в переключателе, затем откройте снова.</p>}
     <button type="button" className="card block min-h-11 px-4" disabled={checking} onClick={() => void retry()}>
       {checking ? 'Проверяю обновление…' : updateReady ? 'Открыть обновлённую версию' : 'Проверить обновление и открыть снова'}
     </button>
     <button type="button" className="card block min-h-11 px-4" onClick={() => void save()}>Сохранить копию</button>
-    {problem === 'changed' && <button type="button" className="card block min-h-11 px-4" onClick={() => void save(true)}>Сохранить данные старой версии</button>}
+    {(problem === 'changed' || problem === 'legacy-conflict') && <button type="button" className="card block min-h-11 px-4" onClick={() => void save(true)}>Сохранить данные старой версии</button>}
     {copyStatus && <p role="status" className="text-sm">{copyStatus}</p>}
     {copy && <a className="card inline-flex min-h-11 items-center px-4" href={copy.href} download={copy.name}>Скачать файл копии</a>}
   </main>;

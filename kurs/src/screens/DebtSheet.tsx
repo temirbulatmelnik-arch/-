@@ -3,13 +3,13 @@ import { useLedger } from './Checkup';
 // Карточка долга: обновить остаток, внести досрочно, условия. И форма нового долга.
 import { Lock, Trash2 } from 'lucide-react';
 import { useState } from 'react';
-import { useShallow } from 'zustand/react/shallow';
 import { Field, Money, PrimaryButton, SecondaryButton, Segmented, Sheet, Switch } from '../components/ui';
 import { ddmmyyyy, monthName, relDays } from '../domain/dates';
 import { parseAmount, pct, rub } from '../domain/money';
 import type { Debt, DebtKind } from '../domain/types';
 import { useStore } from '../store/store';
-import { toast, useToday, useUi } from '../store/ui';
+import { commitFinance, toast, useToday, useUi, writeFinance } from '../store/ui';
+import { exchangeRevision } from '../domain/exchange';
 
 export function DebtSheet() {
   const id = useUi(s => s.debt);
@@ -33,10 +33,11 @@ const ruleText = (d: Debt) => {
 
 function Body({ d }: { d: Debt }) {
   const now = useToday();
-  const [updateDebt, prepay, removeDebt, book] = useStore(useShallow(s => [s.updateDebt, s.prepay, s.removeDebt, s.accountBook] as const));
+  const book = useStore(s => s.accountBook);
   const projected = useLedger().debtBalances[d.id];
   const set = useUi(s => s.set);
   const [balance, setBalance] = useState(String(d.balance));
+  const [snapshotRevision, setSnapshotRevision] = useState(() => exchangeRevision(useStore.getState()));
   const [extra, setExtra] = useState('');
   const [account, setAccount] = useState(RESERVE_ACCOUNT);
   const [principal, setPrincipal] = useState('');
@@ -46,6 +47,17 @@ function Body({ d }: { d: Debt }) {
   const principalValue = parseAmount(principal);
   const extraValue = parseAmount(extra) ?? 0;
   const interest = (d.balance * d.rate) / 12;
+  const saveBalance = async (value: number, closure?: boolean) => {
+    const saved = await commitFinance(state => {
+      if (exchangeRevision(state) !== snapshotRevision) return false;
+      state.updateDebt(d.id, { balance: value, ...(closure === undefined ? {} : { closed: closure, closedOn: closure ? now : undefined }) });
+      return true;
+    });
+    if (!saved) return;
+    if (!saved.value) { toast('Данные изменились. Откройте долг заново и проверьте остаток'); return; }
+    setSnapshotRevision(exchangeRevision(useStore.getState()));
+    toast(closure ? 'Закрытие договора записано' : 'Остаток обновлён');
+  };
 
   return (
     <div className="space-y-4 pt-1">
@@ -100,7 +112,7 @@ function Body({ d }: { d: Debt }) {
               <input value={balance} onChange={e => setBalance(e.target.value)} inputMode="decimal" className="field text-[18px] font-medium" />
             </Field>
             <SecondaryButton className="w-full" disabled={parseAmount(balance) == null || parseAmount(balance) === d.balance}
-              onClick={() => { updateDebt(d.id, { balance: parseAmount(balance)! }); toast('Остаток обновлён'); }}>Сохранить остаток</SecondaryButton>
+              onClick={() => saveBalance(parseAmount(balance)!)}>Сохранить остаток</SecondaryButton>
           </div>
 
           <div className="card space-y-3 p-4">
@@ -114,25 +126,26 @@ function Body({ d }: { d: Debt }) {
             <Field label="Проценты по выписке"><input className="field" inputMode="decimal" value={interestPart} onChange={e => setInterestPart(e.target.value)} /></Field>
             <Field label="Комиссия по выписке"><input className="field" inputMode="decimal" value={fee} onChange={e => setFee(e.target.value)} /></Field>
             <label className="flex min-h-11 items-center gap-2 text-[13px]"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} /> Банк уже списал деньги</label>
-            <PrimaryButton disabled={!confirmed || extraValue <= 0 || principalValue == null} onClick={() => {
-              const ok = prepay(d.id, extraValue, account, { bankConfirmed: true, principal: principalValue!, interest: parseAmount(interestPart) ?? undefined, fee: parseAmount(fee) ?? undefined });
+            <PrimaryButton disabled={!confirmed || extraValue <= 0 || principalValue == null} onClick={async () => {
+              const saved = await commitFinance(state => state.prepay(d.id, extraValue, account, { bankConfirmed: true, principal: principalValue!, interest: parseAmount(interestPart) ?? undefined, fee: parseAmount(fee) ?? undefined }));
+              if (!saved) return;
+              const ok = saved.value;
               if (ok) { setExtra(''); setPrincipal(''); setInterestPart(''); setFee(''); setConfirmed(false); }
               toast(ok ? 'Досрочный платёж учтён' : 'Проверьте разбивку и выписку: такой платёж уже может быть в истории');
             }}>Подтвердить платёж</PrimaryButton>
           </div>
-          {(d.balance < 0.01 || projected.estimated < 0.01) && <SecondaryButton className="w-full" onClick={() => {
+          {(d.balance < 0.01 || projected.estimated < 0.01) && <SecondaryButton className="w-full" onClick={async () => {
             if (window.confirm('Подтвердите, что в банке нет задолженности и договор закрыт.')) {
-              updateDebt(d.id, { balance: 0, closed: true, closedOn: now });
-              toast('Закрытие договора записано');
+              await saveBalance(0, true);
             }
           }}>Подтвердить закрытие договора</SecondaryButton>}
         </>
       )}
 
       {d.closed && (
-        <SecondaryButton className="w-full" onClick={() => updateDebt(d.id, { closed: false, closedOn: undefined, balance: Math.max(1, parseAmount(balance) ?? 1) })}>Открыть снова</SecondaryButton>
+        <SecondaryButton className="w-full" onClick={() => saveBalance(Math.max(1, parseAmount(balance) ?? 1), false)}>Открыть снова</SecondaryButton>
       )}
-      <button type="button" onClick={() => { if (confirm(`Удалить «${d.short}» из приложения?`)) { removeDebt(d.id); set({ debt: null }); } }}
+      <button type="button" onClick={async () => { if (confirm(`Удалить «${d.short}» из приложения?`) && await writeFinance('removeDebt', d.id)) set({ debt: null }); }}
         className="flex w-full items-center justify-center gap-1.5 py-2 text-[13px] font-medium text-faint"><Trash2 size={14} /> Удалить долг из приложения</button>
     </div>
   );
@@ -147,7 +160,7 @@ export function NewDebtSheet({ open, onClose }: { open: boolean; onClose: () => 
 }
 
 function NewDebt({ onClose }: { onClose: () => void }) {
-  const [debts, addDebt] = useStore(useShallow(s => [s.debts, s.addDebt] as const));
+  const debts = useStore(s => s.debts);
   const [kind, setKind] = useState<DebtKind>('card');
   const [name, setName] = useState('');
   const [balance, setBalance] = useState('');
@@ -158,14 +171,14 @@ function NewDebt({ onClose }: { onClose: () => void }) {
   const b = parseAmount(balance), r = parseAmount(rate), p = parseAmount(payment), dd = Number(day);
   const ok = name.trim() && b != null && b > 0 && r != null && dd >= 1 && dd <= 31 && (kind === 'card' || (p != null && p > 0));
 
-  const save = () => {
+  const save = async () => {
     if (!ok) return;
     const id = `${name.trim().toLowerCase().replace(/[^a-zа-я0-9]+/gi, '-')}-${Date.now().toString(36)}`;
-    addDebt({
+    if (!await writeFinance('addDebt', {
       id, name: name.trim(), short: name.trim(), kind, balance: b!, startBalance: b!, rate: r! / 100, dueDay: dd,
       rule: kind === 'card' ? { type: 'interestPlus', share: 0.03 } : { type: 'fixed', amount: p! },
       frozen: kind === 'card' ? frozen : false, order: Math.max(0, ...debts.map(x => x.order)) + 1, closed: false, updatedAt: new Date().toISOString(),
-    });
+    })) return;
     toast('Долг добавлен');
     onClose();
   };

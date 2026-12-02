@@ -5,28 +5,34 @@ import { SkyHeader } from '../components/Petersburg';
 import { PrimaryButton, SecondaryButton } from '../components/ui';
 import type { PlanSeed } from '../domain/types';
 import { open, type Sealed } from '../domain/vault';
-import { useStore } from '../store/store';
+import { commitFinance } from '../store/ui';
 
 export function Onboarding() {
-  const loadSeed = useStore(s => s.loadSeed);
-  const startEmpty = useStore(s => s.startEmpty);
-  const importData = useStore(s => s.importData);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const file = useRef<HTMLInputElement>(null);
+  const inFlight = useRef(false);
 
-  const unlock = async () => {
+  const openProfile = (action: () => Promise<void>) => async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setBusy(true); setError('');
+    try { await action(); }
+    finally { inFlight.current = false; setBusy(false); }
+  };
+
+  const unlock = openProfile(async () => {
     try {
       const sealed = (await (await fetch('./seed.enc.json', { cache: 'no-cache' })).json()) as Sealed;
       const plain = await open(sealed, code);
       if (!plain) { setError('Код не подходит. Проверьте буквы и цифры.'); return; }
-      loadSeed(JSON.parse(plain) as PlanSeed, code);
+      const seed = JSON.parse(plain) as PlanSeed;
+      await commitFinance(state => { if (!state.ready) state.loadSeed(seed, code); });
     } catch {
       setError('Не удалось загрузить план. Нужен интернет при первом запуске.');
-    } finally { setBusy(false); }
-  };
+    }
+  });
 
   return (
     <div className="pt-safe pb-safe mx-auto flex min-h-dvh max-w-md flex-col">
@@ -46,11 +52,19 @@ export function Onboarding() {
       <div className="space-y-2 px-5 py-6">
         <input ref={file} type="file" accept="application/json,.json" hidden onChange={async e => {
           const f = e.target.files?.[0];
-          if (f) { try { if (!importData(JSON.parse(await f.text()))) setError('Это не резервная копия «Курса»'); } catch { setError('Файл не читается'); } }
           e.target.value = '';
+          if (!f) return;
+          await openProfile(async () => {
+            try {
+              const data: unknown = JSON.parse(await f.text());
+              const result = await commitFinance(state => state.ready || state.importData(data));
+              if (result?.value === false) setError('Это не резервная копия «Курса»');
+            } catch { setError('Файл не читается'); }
+          })();
         }} />
-        <SecondaryButton onClick={() => file.current?.click()} className="w-full"><Upload size={17} /> Восстановить из резервной копии</SecondaryButton>
-        <button type="button" onClick={startEmpty} className="w-full py-2 text-[14px] font-medium text-muted">Начать с нуля и внести долги вручную</button>
+        <SecondaryButton onClick={() => file.current?.click()} disabled={busy} className="w-full"><Upload size={17} /> Восстановить из резервной копии</SecondaryButton>
+        <button type="button" onClick={openProfile(async () => { await commitFinance(state => { if (!state.ready) state.startEmpty(); }); })}
+          disabled={busy} className="w-full py-2 text-[14px] font-medium text-muted">Начать с нуля и внести долги вручную</button>
       </div>
     </div>
   );

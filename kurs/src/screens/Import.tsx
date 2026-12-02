@@ -19,7 +19,7 @@ import { draft, parseBankTable, parseCsv, parseText, type DraftTx } from '../dom
 import type { CategoryId, Source } from '../domain/types';
 import { weekToClose } from '../domain/weekly';
 import { uid, useStore } from '../store/store';
-import { toast, useUi } from '../store/ui';
+import { commitFinance, toast, useUi } from '../store/ui';
 
 export function ImportSheet() {
   const open = useUi(s => s.scan);
@@ -31,7 +31,7 @@ export function ImportSheet() {
   );
 }
 
-type Review = { duplicates?: ReturnType<typeof fromDrafts>['duplicates']; summary: string; warnings: string[]; items: AnyProposal[]; batch?: BankImportBatch; statement?: StatementCheck; accountId?: string; rejected?: number };
+type Review = { duplicates?: ReturnType<typeof fromDrafts>['duplicates']; summary: string; warnings: string[]; items: AnyProposal[]; batch?: BankImportBatch; statement?: StatementCheck; accountId?: string; rejected?: number; revision?: string };
 type Step = { s: 'pick' } | { s: 'text' } | { s: 'busy'; label: string } | { s: 'review'; review: Review } | { s: 'routes'; labels: string[]; done: (routes: Record<string, string>) => void } | { s: 'screenshots'; images: ImageOCR[] } | { s: 'error'; text: string };
 
 async function sha256Hex(data: BufferSource) {
@@ -84,7 +84,7 @@ function Flow() {
     try {
       const c = ctx();
       const r = await analyze({ files, apiKey, model, debts: c.cal.debts, now: c.now });
-      setStep({ s: 'review', review: fromAi(r, c) });
+      setStep({ s: 'review', review: { ...fromAi(r, c), revision: exchangeRevision(c.cal) } });
     } catch (e) { fail(e, AiError); }
   };
 
@@ -281,8 +281,9 @@ const SOURCE_LABEL: Record<Source, string> = { life: 'карта жизни', cr
 const NEXT_SOURCE: Record<Source, Source> = { life: 'credit', credit: 'reserve', reserve: 'life' };
 
 function ReviewList({ review, onBack }: { review: Review; onBack: () => void }) {
-  const [revision] = useState(() => exchangeRevision(useStore.getState()));
+  const [revision] = useState(() => review.revision ?? exchangeRevision(useStore.getState()));
   const [items, setItems] = useState<AnyProposal[]>(review.items);
+  const inFlight = useRef(false);
   const set = useUi(s => s.set);
   const patch = (id: string, p: Partial<AnyProposal>) => setItems(list => list.map(i => (i.id === id ? ({ ...i, ...p } as AnyProposal) : i)));
   const on = items.filter(i => i.on && (i.type !== 'income' || i.event) && (i.type !== 'tx' || (!(i.tx.structured && i.tx.skip) && (!i.tx.duplicate || i.tx.needsDuplicateReview))));
@@ -293,10 +294,35 @@ function ReviewList({ review, onBack }: { review: Review; onBack: () => void }) 
   const displayed = showAll ? items : exceptions;
   const spent = on.reduce((s, i) => s + (i.type === 'tx' ? i.tx.amount : 0), 0);
 
-  const apply = () => {
-    const store = useStore.getState();
+  const apply = async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    let committed;
+    try {
+      committed = await commitFinance(store => applyReview(store));
+    } finally { inFlight.current = false; }
+    if (!committed) return;
+    if (committed.value === 'empty') { toast('Новых операций нет'); return; }
+    const { applied, bonus, batch, txs } = committed.value;
+    if (!applied && !bonus) { toast('Данные изменились или операции требуют сверки. Откройте выписку заново.'); return; }
+    if (applied) {
+      const check = batch?.statement;
+      toast(check?.status === 'mismatch' || check?.ledgerClosingMinor != null && check.ledgerClosingMinor !== check.closingMinor
+        ? 'Операции записаны. Конечный остаток требует сверки.' : `Обновлено: ${on.length}`);
+    }
+    if (bonus?.type === 'income' && bonus.event) { set({ scan: false, bonus: { event: { ...bonus.event, amount: bonus.amount } } }); return; }
+    // в выходные и в начале недели после выписки — сразу итог недели
+    const now = today(), dow = fromKey(now).getDay();
+    const closures = useStore.getState().closures;
+    const monday = weekToClose(now, closures);
+    if ((dow === 0 || dow === 6 || dow === 1 || dow === 2) && !closures[monday] && txs.length) set({ scan: false, week: monday });
+    else set({ scan: false });
+  };
+
+  const applyReview = (store: ReturnType<typeof useStore.getState>) => {
     // снимок до изменений — неверный импорт откатывается в «Связи с чатом» → «Последние импорты»
     const result: { bonus?: AnyProposal } = {};
+    let draftComplete = false;
     const seenCsv = new Set(store.expenses.map(expense => expense.fingerprint));
     const txs = on.flatMap(i => {
       if (i.type !== 'tx') return [];
@@ -306,7 +332,7 @@ function ReviewList({ review, onBack }: { review: Review; onBack: () => void }) 
       }
       return [i.tx];
     });
-    if (!txs.length && on.every(i => i.type === 'tx')) { toast('Новых операций нет'); return; }
+    if (!txs.length && on.every(i => i.type === 'tx')) return 'empty' as const;
     const unresolved = items.some(item => !on.includes(item) && (item.type === 'posting' || item.type === 'income' ||
       item.type === 'mark' || item.type === 'tx' && (!item.tx.duplicate || item.tx.needsDuplicateReview)));
     const batch = review.batch ? { ...review.batch, ...(unresolved ? { partial: true as const } : {}) } : undefined;
@@ -327,10 +353,10 @@ function ReviewList({ review, onBack }: { review: Review; onBack: () => void }) 
         }
         if (i.type === 'refund') {
           const accountId = cashAccount(i.expense) ?? i.expense.creditCard;
-          if (accountId) {
-            store.saveOperation({ id: uid(), externalId: JSON.stringify(['refund', i.expense.id, i.date, i.amount, i.name]),
-              type: 'refund', expenseId: i.expense.id, accountId, debtId: i.expense.source === 'credit' ? i.expense.creditCard : undefined,
-              amount: Math.min(i.expense.amount, i.amount), date: i.date, createdAt: new Date().toISOString(), status: 'confirmed', origin: 'bank', fundingSource: 'unknown' });
+          if (!accountId || !store.saveOperation({ id: uid(), externalId: JSON.stringify(['refund', i.expense.id, i.date, i.amount, i.name]),
+            type: 'refund', expenseId: i.expense.id, accountId, debtId: i.expense.source === 'credit' ? i.expense.creditCard : undefined,
+            amount: Math.min(i.expense.amount, i.amount), date: i.date, createdAt: new Date().toISOString(), status: 'confirmed', origin: 'bank', fundingSource: 'unknown' })) {
+            throw new Error('refund row could not be committed');
           }
         }
         if (i.type === 'posting' && !store.saveOperation({ ...i.op, createdAt: new Date().toISOString() })) {
@@ -362,20 +388,9 @@ function ReviewList({ review, onBack }: { review: Review; onBack: () => void }) 
         batch.statement = { ...statement, accountId: review.accountId,
           ...(balance != null ? { ledgerClosingMinor: cents(balance) } : {}) };
       }
+      draftComplete = true;
     });
-    const bonus = result.bonus;
-    if (!applied && !bonus) { toast('Данные изменились или операции уже учтены. Откройте выписку заново.'); return; }
-    if (applied) {
-      const check = batch?.statement;
-      toast(check?.status === 'mismatch' || check?.ledgerClosingMinor != null && check.ledgerClosingMinor !== check.closingMinor
-        ? 'Операции записаны. Конечный остаток требует сверки.' : `Обновлено: ${on.length}`);
-    }
-    if (bonus && bonus.type === 'income' && bonus.event) { set({ scan: false, bonus: { event: { ...bonus.event, amount: bonus.amount } } }); return; }
-    // в выходные и в начале недели после выписки — сразу итог недели
-    const now = today(), dow = fromKey(now).getDay();
-    const monday = weekToClose(now, useStore.getState().closures);
-    if ((dow === 0 || dow === 6 || dow === 1 || dow === 2) && !useStore.getState().closures[monday] && txs.length) set({ scan: false, week: monday });
-    else set({ scan: false });
+    return { applied, bonus: draftComplete ? result.bonus : undefined, batch, txs };
   };
 
   const groups: [string, AnyProposal['type'][]][] = [['Платежи и долги', ['mark', 'debt', 'due']], ['Переводы', ['person', 'transfer']], ['Поступления и возвраты', ['income', 'refund', 'interest', 'posting']], ['Счета', ['card', 'reserve']], ['Траты', ['tx']], ['Не траты', ['info']]];

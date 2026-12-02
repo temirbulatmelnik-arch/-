@@ -24,7 +24,7 @@ import { currentPhase, monthlyInterest, planConfig, targetDebt } from '../domain
 import { checklistDue } from '../domain/planUpdate';
 import type { ChecklistItem, Debt } from '../domain/types';
 import { useStore } from '../store/store';
-import { useCal, useToday, useUi, type PlanView } from '../store/ui';
+import { useCal, useToday, useUi, writeFinance, type PlanView } from '../store/ui';
 import { NewDebtSheet } from './DebtSheet';
 
 export const DEFAULT_RULES = [
@@ -271,7 +271,7 @@ function DebtCard({ n, d, balance, next, closeMonth, target, onClick }: { n: num
 
 function ChecklistView() {
   const now = useToday();
-  const [checklist, checks, toggleCheck] = useStore(useShallow(s => [s.checklist, s.checks, s.toggleCheck] as const));
+  const [checklist, checks] = useStore(useShallow(s => [s.checklist, s.checks] as const));
   const set = useUi(s => s.set);
   const marks = useStore(s => s.marks);
   const isDone = (c: ChecklistItem) => checks[c.id]?.done ?? !!(c.done || (c.eventKey && marks[c.eventKey]?.done));
@@ -296,7 +296,7 @@ function ChecklistView() {
             const done = isDone(c);
             const due = done ? null : checklistDue(c, now);
             return (
-              <motion.button layout layoutDependency={i} transition={spring} key={c.id} ref={c.id === focus ? focused : undefined} type="button" onClick={() => toggleCheck(c.id)} aria-pressed={done}
+              <motion.button layout layoutDependency={i} transition={spring} key={c.id} ref={c.id === focus ? focused : undefined} type="button" onClick={() => void writeFinance('toggleCheck', c.id)} aria-pressed={done}
                 className={`flex w-full items-start gap-3 px-4 py-3.5 text-left transition-colors duration-700 ${done ? 'opacity-50' : ''} ${c.id === focus ? 'bg-sea/12' : ''}`}>
                 <motion.span animate={{ scale: done ? [1, 1.3, 1] : 1 }} transition={{ duration: 0.35 }} className={`mt-0.5 grid size-6 shrink-0 place-items-center rounded-full border ${done ? 'border-transparent bg-pos text-white' : due === 'overdue' ? 'border-warn' : 'border-line'}`}>{done && <Check size={13} strokeWidth={2.5} />}</motion.span>
                 <span className="min-w-0 flex-1">

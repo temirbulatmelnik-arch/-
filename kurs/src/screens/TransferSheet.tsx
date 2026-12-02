@@ -8,7 +8,7 @@ import { fundingBalanceKnown } from '../domain/ledger';
 import { weeklyLimit } from '../domain/plan';
 import { parseAmount } from '../domain/money';
 import { uid, useStore } from '../store/store';
-import { toast, useCal, useUi } from '../store/ui';
+import { commitFinance, toast, useCal, useUi } from '../store/ui';
 import { useLedger } from './Checkup';
 
 type Action = NonNullable<ReturnType<typeof useUi.getState>['transfer']>;
@@ -62,13 +62,13 @@ function Body({ action, close }: { action: Action; close: () => void }) {
       [{ mode: 'via' as const, title: 'Через основную карту' }, { mode: 'existing' as const, title: 'Выделить из остатка счёта списания' }, { mode: 'forward' as const, title: 'С основной карты дальше' }] : []),
     { mode: 'allocate', title: 'Выделить из зачисленного дохода' },
   ];
-  const submit = () => {
+  const submit = async () => {
     if (!value) return;
-    const s = useStore.getState();
-    const ok = action.kind === 'sweep' ? (keepForWeek ? s.keepIncomeForWeek(id, value, date) : s.sweepIncome(id, action.accountId, value, date))
+    const saved = await commitFinance(s => action.kind === 'sweep' ? (keepForWeek ? s.keepIncomeForWeek(id, value, date) : s.sweepIncome(id, action.accountId, value, date))
       : action.kind === 'return' ? s.returnEarmark(id, action.held.accountId, action.held.key, value, date)
-        : plan?.accountId && s.fundPayment(id, mode, plan.events.map(e => e.key), plan.date, plan.accountId, value, date);
-    if (!ok) { toast('Сумма или маршрут изменились. Сверьте остатки и выберите актуальный платёж.'); return; }
+        : !!plan?.accountId && s.fundPayment(id, mode, plan.events.map(e => e.key), plan.date, plan.accountId, value, date));
+    if (!saved) return;
+    if (!saved.value) { toast('Сумма или маршрут изменились. Сверьте остатки и выберите актуальный платёж.'); return; }
     toast(keepForWeek ? 'Деньги оставлены на неделю' : existingAssignment ? 'Деньги выделены под платёж' : 'Перевод записан');
     close();
   };

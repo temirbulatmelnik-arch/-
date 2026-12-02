@@ -1,20 +1,21 @@
 import { allocatePayrollReceipt, payrollReceiptParts } from './payrollReceipts';
-import { accountOptions, appendOperations, bookOperationAllowed, budgetExpenses, canonicalBook, cashAccount, cents, EMPTY_BOOK, LIFE_ACCOUNT, linkedExpenseId, kopecks, monthDebtActivity, RESERVE_ACCOUNT, reviseOperations, rubles, validAmount, validBankBalance, validDate, validLoanReview, validPayoffTerms, validSplitDebit, validSplitPlan, type AccountBook, type CashAccount, type PaymentShare } from './accounts';
+import { accountOptions, appendOperations, bookOperationAllowed, budgetExpenses, canonicalBook, captureSnapshot, cashAccount, cents, EMPTY_BOOK, includedAuthorizationIds, LIFE_ACCOUNT, linkedExpenseId, kopecks, monthDebtActivity, RESERVE_ACCOUNT, reviseOperations, rubles, validAmount, validBankBalance, validDate, validLoanReview, validPayoffTerms, validSplitDebit, validSplitPlan, type AccountBook, type CashAccount, type PaymentShare } from './accounts';
 import { validPayroll, with2027Unit, type PayrollActual, type PayrollProfile, type PayRate, type Vacation } from './payroll';
 import { payrollRegister } from './payrollRegister';
+import { queueExpenseReview } from './journal';
 import { annualIncome } from './annualIncome';
 // Файл обмена с чатом «Финансы»: один формат в обе стороны.
 // Приложение выгружает всё, что знает (status — сводка только для чтения); чат возвращает тот же формат,
 // но только с изменениями. Списки с id/key — «добавить или изменить», удаление — только явное "delete": true.
 // Перед применением приложение показывает разницу по разделам; присланное без изменений ничего не трогает.
 import { bridgeState, weekMoney, type Bridge } from './bridge';
-import { canVoidOperation, cardOn, ledger, reserveAnchor, type Checkup, type LedgerInput } from './ledger';
+import { canVoidOperation, cardOn, cashSnapshots, expenseSnapshot, ledger, type Checkup, type LedgerInput } from './ledger';
 import { compare2027Coverage, compareCoverage, coverage, coverageInput, discretionaryLiquidityCap, HORIZON_DAYS, safePrepayment } from './coverage';
 import { PROTOCOL_VERSION } from './sync';
 import { eventsBetween, incomeStatus, paidOn, type CalendarInput, type IncomeStatus } from './calendar';
 import { categorize } from './categorize';
 import { DEFAULT_PREPARATION_TIME, partialPayments, paymentPreparations, preparationInstant, budgetWithCarry } from './funds';
-import { addDays, daysBetween, ddmm, plural, weekStart } from './dates';
+import { addDays, daysBetween, ddmm, plural, today, weekStart } from './dates';
 import { CATEGORIES, CATEGORY, currentPhase, DEFAULT_PLAN, reserveNeed, withPlan, type BonusRule, type PlanConfig } from './plan';
 import { availableToday, dayBudget, weekSummary } from './summary';
 import type {
@@ -53,7 +54,7 @@ type WorkPatch = Omit<Partial<PayrollProfile>, 'rates' | 'vacations'> & {
   remove?: { section: 'attendance' | 'workingHours' | 'absenceHours' | 'deductions' | 'extras' | 'payDates' | 'payDateSources' | 'aliases' | 'taxBase'; key: string; delete: true }[];
   clear?: ('accountId' | 'advancesBy' | 'cautiousUnit2027' | 'quarterlyBonus' | 'vacationDaysRemaining')[];
 };
-export interface Correction { key: string; oldValue: number; newValue: number; reason: string; source: string; revision: string; date?: string; availableSnapshot?: true }
+export interface Correction { key: string; oldValue: number; newValue: number; reason: string; source: string; revision: string; date?: string; availableSnapshot?: true; observedAt?: string; includedOperationIds?: string[]; excludedOperationIds?: string[] }
 type PayrollDocumentAmounts = Pick<PayrollActual, 'gross' | 'tax' | 'otherWithheld'>;
 type BookRemoval = { section: 'accounts' | 'paymentAccounts' | 'historicalLoans' | 'creditChargeKinds' | 'loanReviews' | 'splitPlans' | 'splitDebits' | 'operations' | 'payoffTerms' | 'stress'; key: string; delete: true };
 
@@ -154,7 +155,7 @@ const hash = (s: string) => {
   return (h >>> 0).toString(36);
 };
 
-function canonical(value: unknown): string {
+export function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.entries(value).filter(([, v]) => v !== undefined)
     .sort(([a], [b]) => a.localeCompare(b)).map(([key, v]) => `${JSON.stringify(key)}:${canonical(v)}`).join(',')}}`;
@@ -302,8 +303,8 @@ function buildSnapshot(s: ExchangeState, now: string, short: boolean): ExchangeF
         narrow: cov.narrow.map(n => ({ date: n.date, title: n.title, left: kopecks(n.balance) })),
       },
       ...(s.accountBook ? {
-        accounts: [{ id: LIFE_ACCOUNT, expected: led.card, posted: led.cardPosted, confirmed: s.cardBalance?.amount ?? null, date: led.cardFrom?.date },
-          { id: RESERVE_ACCOUNT, expected: led.reserveVerified ? led.reserve : null, posted: led.reservePosted, confirmed: led.reserveVerified ? s.reserve : null, date: reserveAnchor(s.reserveLog ?? [])?.date },
+        accounts: [{ id: LIFE_ACCOUNT, expected: led.card, posted: led.cardPosted, confirmed: led.cardFrom?.amount ?? null, date: led.cardFrom?.date },
+          { id: RESERVE_ACCOUNT, expected: led.reserveVerified ? led.reserve : null, posted: led.reservePosted, confirmed: led.reserveFrom?.amount ?? null, date: led.reserveFrom?.date },
           ...led.cashAccounts.map(a => ({ id: a.id, name: a.name, expected: a.expected, confirmed: a.balance?.amount ?? null, date: a.balance?.date }))],
         debtActivity: monthDebtActivity(s.accountBook, s.expenses, now),
         ...(!short ? { pendingReview: {
@@ -1055,6 +1056,8 @@ const stepExpenses: Step = (f, s, ctx) => {
   const validCat = (c?: string): c is CategoryId => !!c && c in CATEGORY;
   const strict = centPrecision(f);
   const complete = completePatch(f);
+  const booked = (expense: Expense) => complete && expenseSnapshot({ ...s, checkups: s.checkups ?? [], reserveLog: s.reserveLog ?? [], bridge: s.bridge ?? null }, expense, ctx.now);
+  let reviewedBook = s.accountBook ?? EMPTY_BOOK;
   const knownAccounts = new Set(accountOptions(s.accountBook ?? EMPTY_BOOK).map(a => a.id));
   if ((!ctx.only || ctx.only.has('accountBook')) && Array.isArray(f.accountBook?.accounts)) {
     for (const a of f.accountBook.accounts) if (a && typeof a.id === 'string' && typeof a.name === 'string' && validBankBalance(a.balance)) knownAccounts.add(a.id);
@@ -1074,6 +1077,7 @@ const stepExpenses: Step = (f, s, ctx) => {
       continue;
     }
     if (p.delete) {
+      if (i >= 0 && booked(list[i])) { errors.push(`expenses.${list[i].id}: расход относится к банковскому снимку, нужна локальная сверка`); continue; }
       if (i >= 0) { const e = list[i]; lines.push(`Удалить: ${ddmm(e.date)} ${e.note || catName(e.category)}, ${money(e.amount)}`); list = list.filter((_, k) => k !== i); }
       continue;
     }
@@ -1096,6 +1100,12 @@ const stepExpenses: Step = (f, s, ctx) => {
       if (strict && (p.budgetScope === 'weekly' || p.budgetScope === 'separate' || p.budgetScope === 'unknown') && p.budgetScope !== cur.budgetScope) { next.budgetScope = p.budgetScope; changes.push('недельный бюджет'); }
       if (strict && (p.fundingSource === 'own' || p.fundingSource === 'borrowed' || p.fundingSource === 'unknown') && p.fundingSource !== cur.fundingSource) { next.fundingSource = p.fundingSource; changes.push('источник денег'); }
       if (strict && p.occurredAt && Number.isFinite(Date.parse(p.occurredAt)) && cur.occurredAt !== p.occurredAt) { next.occurredAt = p.occurredAt; changes.push('время'); }
+      const routeChanged = next.date !== cur.date || next.source !== cur.source || cashAccount(next) !== cashAccount(cur) ||
+        next.creditCard !== cur.creditCard || next.occurredAt !== cur.occurredAt;
+      const point = (routeChanged || cents(next.amount) !== cents(cur.amount)) && booked(cur);
+      if (point && (routeChanged || cur.date >= point.date)) {
+        errors.push(`expenses.${cur.id}: сумму, дату и маршрут сверенного расхода можно уточнить после локальной сверки`); continue;
+      }
       if (complete && changes.length) {
         const refunds = s.accountBook?.operations.filter(op => op.type === 'refund' && op.expenseId === cur.id && op.status === 'confirmed') ?? [];
         if (refunds.some(op => op.date < next.date || next.source !== cur.source || cashAccount(next) !== cashAccount(cur) || next.creditCard !== cur.creditCard) ||
@@ -1103,6 +1113,7 @@ const stepExpenses: Step = (f, s, ctx) => {
           errors.push(`expenses.${cur.id}: изменение расходится с подтверждённым возвратом`); continue;
         }
       }
+      if (point && point.snapshotId) reviewedBook = queueExpenseReview(reviewedBook, point.snapshotId, cur, next, ctx.at);
       if (changes.length) { list[i] = next; lines.push(`${ddmm(cur.date)} ${cur.note || catName(cur.category)}: ${changes.join(', ')}`); }
       continue;
     }
@@ -1138,7 +1149,7 @@ const stepExpenses: Step = (f, s, ctx) => {
     const current = new Map(list.map(expense => [expense.id, expense]));
     const changes = s.expenses.filter(before => current.get(before.id) !== before)
       .map(before => ({ at: ctx.at, before, after: current.get(before.id) }));
-    if (changes.length) patch.accountBook = { ...s.accountBook, expenseChanges: [...s.accountBook.expenseChanges ?? [], ...changes] };
+    if (changes.length) patch.accountBook = { ...reviewedBook, expenseChanges: [...reviewedBook.expenseChanges ?? [], ...changes] };
   }
   return { lines, patch, errors };
 };
@@ -1171,11 +1182,13 @@ const stepBridge: Step = (f, s) => {
 const stepMoney: Step = (f, s) => {
   const lines: string[] = [];
   const patch: Partial<ExchangeState> = {};
-  if (isNum(f.reserve) && Math.abs(f.reserve - s.reserve) >= 1) { lines.push(`Резерв: ${arrow(money(s.reserve), money(f.reserve))}`); patch.reserve = f.reserve; }
-  if (isNum(f.savings) && Math.abs(f.savings - s.savings) >= 1) { lines.push(`Копилка недельных остатков: ${arrow(money(s.savings), money(f.savings))}`); patch.savings = f.savings; }
-  if (f.card && isNum(f.card.amount) && isDate(f.card.date) && (!s.cardBalance || Math.abs(s.cardBalance.amount - f.card.amount) >= 1 || s.cardBalance.date !== f.card.date)) {
+  if (isNum(f.reserve) && cents(f.reserve) !== cents(s.reserve)) { lines.push(`Резерв: ${arrow(money(s.reserve), money(f.reserve))}`); patch.reserve = f.reserve; }
+  if (isNum(f.savings) && cents(f.savings) !== cents(s.savings)) { lines.push(`Копилка недельных остатков: ${arrow(money(s.savings), money(f.savings))}`); patch.savings = f.savings; }
+  if (f.card && isNum(f.card.amount) && isDate(f.card.date) && (!s.cardBalance || cents(s.cardBalance.amount) !== cents(f.card.amount) || s.cardBalance.date !== f.card.date)) {
     lines.push(`Зарплатная карта: ${money(f.card.amount)} на ${ddmm(f.card.date)}`);
-    patch.cardBalance = { amount: f.card.amount, date: f.card.date, source: 'manual' };
+    const { amount, date, source, at, kind, capture, reason, excludedIds, includedExpenseIds, operationIds, unmatchedOnCard } = f.card;
+    patch.cardBalance = { amount, date, source: source === 'statement' ? source : 'manual', at, kind, capture, reason,
+      excludedIds, includedExpenseIds, operationIds, unmatchedOnCard };
   }
   return { lines, patch };
 };
@@ -1717,31 +1730,48 @@ const stepCorrections: Step = (f, s, ctx) => {
     if (basis == null || cents(basis) !== cents(row.oldValue) || (debt && row.newValue < 0)) {
       errors.push(`bankCorrection.${row.key}: прежний банковский остаток не совпадает или не найден`); continue;
     }
-    const confirmed = currentBook.operations.filter(op => op.status === 'confirmed' && op.date <= row.date!).map(op => op.id);
-    if (row.availableSnapshot && (row.key === LIFE_ACCOUNT || row.key === RESERVE_ACCOUNT)) {
-      const latest = [s.cardBalance?.date, ...(s.checkups ?? []).map(check => check.date),
-        ...(s.reserveLog ?? []).filter(entry => entry.abs).map(entry => entry.date)].filter(Boolean).sort().at(-1);
-      if (latest && latest > row.date) { errors.push('Уже есть более свежая банковская точка'); continue; }
-      const operations = canonicalBook(currentBook, s.expenses).operations
-        .filter(op => op.status === 'confirmed' && op.date <= row.date!).map(op => op.id);
-      if (row.key === LIFE_ACCOUNT) patch.cardBalance = { amount: row.newValue, date: row.date,
-        source: 'manual', kind: 'available', reason: row.reason, operationIds: operations,
-        includedExpenseIds: s.expenses.filter(item => item.date <= row.date!).map(item => item.id) };
-      else {
-        patch.reserve = row.newValue;
-        patch.reserveLog = [...(s.reserveLog ?? []), { id: `snapshot:${f.patchId}:reserve`, date: row.date,
-          amount: rubles(cents(row.newValue) - cents(s.reserve)), abs: true, kind: 'available', note: row.reason, operationIds: operations }];
-      }
+    const anchors = cashSnapshots({ ...s, checkups: s.checkups ?? [], reserveLog: s.reserveLog ?? [], bridge: s.bridge ?? null }, ctx.now, currentBook);
+    const prior = row.key === LIFE_ACCOUNT ? anchors.card : row.key === RESERVE_ACCOUNT ? anchors.reserve : debt?.bankBalance ?? cash?.balance;
+    const observedAt = row.observedAt;
+    if (observedAt != null && (typeof observedAt !== 'string' || !Number.isFinite(Date.parse(observedAt)) ||
+        today(new Date(observedAt)) !== row.date || Date.parse(observedAt) > Date.parse(ctx.at)) ||
+        prior && (prior.date > row.date || prior.date === row.date && prior.at && observedAt && Date.parse(prior.at) > Date.parse(observedAt))) {
+      errors.push(`bankCorrection.${row.key}: проверьте время наблюдения, в приложении может быть более свежая сверка`); continue;
     }
-    else if (row.key === LIFE_ACCOUNT) patch.cardBalance = { ...s.cardBalance, amount: row.newValue, date: row.date, source: 'manual', at: ctx.at };
-    else if (row.key === RESERVE_ACCOUNT) patch.reserve = row.newValue;
+    const known = canonicalBook(currentBook, s.expenses).operations.filter(op => op.status === 'confirmed' && op.date <= row.date!);
+    const sameDay = new Set(known.filter(op => op.date === row.date).flatMap(op => [op.id, ...(linkedExpenseId(op) ? [linkedExpenseId(op)!] : [])]));
+    const includes = row.includedOperationIds;
+    const excludes = row.excludedOperationIds;
+    if ([includes, excludes].some(list => list !== undefined && (!Array.isArray(list) || list.some(id => !sameDay.has(id)))) ||
+        known.some(op => [op.id, linkedExpenseId(op)].some(id => id && includes?.includes(id)) &&
+          [op.id, linkedExpenseId(op)].some(id => id && excludes?.includes(id)))) {
+      errors.push(`bankCorrection.${row.key}: проверьте непересекающиеся списки операций на дату снимка`); continue;
+    }
+    const legacy = !completePatch(f) && !observedAt && !includes && !excludes;
+    const included = known.filter(op => legacy || op.date < row.date! || [op.id, linkedExpenseId(op)].some(id => id && includes?.includes(id)));
+    const operationIds = included.map(op => op.id);
+    const includedExpenseIds = included.flatMap(op => linkedExpenseId(op) ?? []);
+    const inclusionComplete = legacy || known.every(op => op.date < row.date! ||
+      [op.id, linkedExpenseId(op)].some(id => id && (includes?.includes(id) || excludes?.includes(id))) ||
+      !!(observedAt && op.at && Date.parse(observedAt) !== Date.parse(op.at)));
+    // A historical correction may include either version of an already settled hold.
+    const ambiguousHold = included.some(op => 'authorizationBase' in op && op.authorizationBase);
+    const authorizations = ambiguousHold ? undefined : includedAuthorizationIds(included, row.date);
+    const capture = captureSnapshot(ctx.revision, ctx.at, inclusionComplete, authorizations);
+    if (row.key === LIFE_ACCOUNT) patch.cardBalance = { amount: row.newValue, date: row.date,
+      source: 'manual', kind: 'available', reason: row.reason, at: observedAt, capture, operationIds, excludedIds: excludes, includedExpenseIds };
+    else if (row.key === RESERVE_ACCOUNT) {
+      patch.reserve = row.newValue;
+      patch.reserveLog = [...(s.reserveLog ?? []), { id: `snapshot:${f.patchId}:reserve`, date: row.date,
+        at: observedAt, capture, snapshotAmount: row.newValue, excludedIds: excludes,
+        amount: rubles(cents(row.newValue) - cents(s.reserve)), abs: true, kind: 'available', note: row.reason, operationIds }];
+    }
     else if (debt) patch.debts = (patch.debts ?? s.debts).map(d => d.id !== row.key ? d : {
-      ...d, balance: row.newValue, updatedAt: ctx.at, bankBalance: { amount: row.newValue, date: row.date!, at: ctx.at,
-        includedIds: [...confirmed, ...s.expenses.filter(e => e.creditCard === d.id && e.date <= row.date!).map(e => e.id)] },
+      ...d, balance: row.newValue, updatedAt: observedAt ?? row.date, bankBalance: { amount: row.newValue, date: row.date!, at: observedAt,
+        capture, includedIds: operationIds, excludedIds: excludes },
     });
     else if (cash) patch.accountBook = { ...currentBook, accounts: currentBook.accounts.map(a => a.id !== row.key ? a : {
-      ...a, balance: { amount: row.newValue, date: row.date!, at: ctx.at,
-        includedIds: [...confirmed, ...s.expenses.filter(e => e.accountId === a.id && e.date <= row.date!).map(e => e.id)] },
+      ...a, balance: { amount: row.newValue, date: row.date!, at: observedAt, capture, includedIds: operationIds, excludedIds: excludes },
     }) };
     lines.push(label(row));
   }

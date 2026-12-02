@@ -10,14 +10,14 @@ import { usePan } from '../components/motion';
 import { Field, PrimaryButton, SecondaryButton, Segmented, Sheet, Tile } from '../components/ui';
 import { today } from '../domain/dates';
 import {
-  applyExchange, buildExchange, exchangeDigest, exchangeFileName, normalize, parseExchange, prepareExchange, type ExchangeFile, type ExchangeSection, type SectionId,
+  applyExchange, buildExchange, exchangeDigest, exchangeFileName, exchangeRevision, normalize, parseExchange, prepareExchange, type ExchangeFile, type ExchangeSection, type SectionId,
 } from '../domain/exchange';
 import { downloadFile } from '../domain/ics';
 import { PROJECT_INSTRUCTIONS, PROTOCOL_VERSION } from '../domain/sync';
 import type { PlanSeed } from '../domain/types';
 import { open as openSealed, type Sealed } from '../domain/vault';
 import { uid, useStore } from '../store/store';
-import { toast, useUi } from '../store/ui';
+import { commitFinance, toast, useUi, writeFinance } from '../store/ui';
 
 export function SyncSheet() {
   const open = useUi(s => s.sync);
@@ -47,6 +47,8 @@ function Body() {
   const [digest, setDigest] = useState<string[]>([]);
   const imports = useStore(s => s.imports);
   const picker = useRef<HTMLInputElement>(null);
+  const previewRevision = useRef('');
+  const inFlight = useRef(false);
   const name = exchangeFileName(today());
 
   const share = async () => {
@@ -54,7 +56,10 @@ function Body() {
     const f = new File([body], name, { type: 'application/json' });
     const nav = navigator as Navigator & { canShare?: (d: ShareData) => boolean };
     if (nav.canShare?.({ files: [f] })) {
-      try { await navigator.share({ files: [f], title: 'Файл обмена «Курса»' }); useStore.getState().setSettings({ lastReportAt: new Date().toISOString() }); } catch { /* отменено */ }
+      try {
+        await navigator.share({ files: [f], title: 'Файл обмена «Курса»' });
+        await writeFinance('setSettings', { lastReportAt: new Date().toISOString() });
+      } catch { /* отменено */ }
     } else {
       downloadFile(name, body, 'application/json');
     }
@@ -63,34 +68,47 @@ function Body() {
   const parse = (raw: string) => {
     const p = parseExchange(raw);
     if (!p) { toast('Не нашёл файл обмена: нужен JSON с "app": "kurs-exchange"'); return; }
-    const f = normalize(p, useStore.getState());
-    const result = prepareExchange(f, useStore.getState(), today());
+    const state = useStore.getState();
+    const f = normalize(p, state);
+    const result = prepareExchange(f, state, today());
     setErrors(result.errors);
     const list = result.sections;
     if (result.errors.length) return;
     if (!list.length) { toast('В файле нет ничего нового'); return; }
-    setFile(f); setSections(list); setOff(new Set()); setDigest(exchangeDigest(f, useStore.getState(), today(), result));
+    previewRevision.current = exchangeRevision(state);
+    setFile(f); setSections(list); setOff(new Set()); setDigest(exchangeDigest(f, state, today(), result));
   };
   // файл, доставленный с сайта, сразу разбираем; отметка «применён» — когда его применили или вернулись назад
   useEffect(() => { if (inbox) parse(inbox.text); }, []);
-  const seenInbox = () => {
-    if (!inbox) return;
-    useStore.getState().setSettings({ inboxSeen: inbox.id });
-    useUi.getState().set({ inbox: null });
+  const cancelReview = async () => {
+    if (inFlight.current) return;
+    if (inbox && await writeFinance('setSettings', { inboxSeen: inbox.id })) useUi.getState().set({ inbox: null });
+    setFile(null);
   };
-  const apply = () => {
-    if (!file) return;
+  const apply = async () => {
+    if (!file || inFlight.current) return;
     if ((file.paymentReconciliation?.length || file.bankCorrection?.some(row => row.availableSnapshot)) && off.size) {
       toast('Для этой банковской сверки примите все разделы вместе');
       return;
     }
-    const s = useStore.getState();
     const only = new Set(sections.map(x => x.id).filter(id => !off.has(id)));
-    const patch = applyExchange(file, s, today(), only, uid);
-    if (!Object.keys(patch).length) { setFile(null); setErrors(['Данные изменились. Разберите актуальный файл ещё раз.']); return; }
     const corrections = sections.find(x => x.id === 'corrections')?.lines;
-    s.applySync(patch, corrections?.join(' · ') || file.summary || digest.join(' · ') || 'Изменения из чата');
-    seenInbox();
+    const revision = previewRevision.current;
+    inFlight.current = true;
+    let committed;
+    try {
+      committed = await commitFinance(state => {
+        if (exchangeRevision(state) !== revision) return false;
+        const patch = applyExchange(file, state, today(), only, uid);
+        if (!Object.keys(patch).length) return false;
+        state.applySync(patch, corrections?.join(' · ') || file.summary || digest.join(' · ') || 'Изменения из чата');
+        if (inbox) state.setSettings({ inboxSeen: inbox.id });
+        return true;
+      });
+    } finally { inFlight.current = false; }
+    if (!committed) return;
+    if (!committed.value) { setFile(null); setErrors(['Данные изменились. Разберите актуальный файл ещё раз.']); return; }
+    if (inbox) useUi.getState().set({ inbox: null });
     toast('Изменения из чата применены');
     setFile(null); setText('');
     useUi.getState().set({ sync: false });
@@ -123,7 +141,7 @@ function Body() {
     </div>;
   }
   if (file) {
-    return <Review file={file} sections={sections} digest={digest} off={off} decide={decide} onBack={() => { seenInbox(); setFile(null); }} onApply={apply} />;
+    return <Review file={file} sections={sections} digest={digest} off={off} decide={decide} onBack={cancelReview} onApply={apply} />;
   }
 
   return (
@@ -184,9 +202,14 @@ function Body() {
               <div key={r.id} className="flex items-start gap-3 py-2.5">
                 <span className="min-w-0 flex-1 text-[13px] leading-snug"><span className="text-muted">{new Date(r.at).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</span><br />{r.summary}</span>
                 <button type="button" className="shrink-0 rounded-full border border-line px-3 py-1.5 text-[12.5px] font-medium"
-                  onClick={() => { if (confirm('Вернуть данные к виду до этого импорта? Более поздние импорты тоже отменятся.')) { useStore.getState().rollbackImport(r.id);
-                    toast(useStore.getState().imports.some(entry => entry.id === r.id)
-                      ? 'После импорта были новые записи. Они сохранены, откат отменён.' : 'Импорт откатан'); } }}>Откатить</button>
+                  onClick={async () => {
+                    if (!confirm('Вернуть данные к виду до этого импорта? Более поздние импорты тоже отменятся.')) return;
+                    const committed = await commitFinance((state, _set, read) => {
+                      state.rollbackImport(r.id);
+                      return !read().imports.some(entry => entry.id === r.id);
+                    });
+                    if (committed) toast(committed.value ? 'Импорт откатан' : 'После импорта были новые записи. Они сохранены, откат отменён.');
+                  }}>Откатить</button>
               </div>
             ))}
           </div>
@@ -326,7 +349,17 @@ export async function checkPlan(): Promise<'updated' | 'unlock' | 'none'> {
     if (!localRev || (sealed.rev ?? 1) <= localRev) return 'none';
     if (s.planCode) {
       const plain = await openSealed(sealed, s.planCode);
-      if (plain) { s.updateFromSeed(JSON.parse(plain) as PlanSeed, s.planCode); toast('План обновлён до новой редакции'); return 'updated'; }
+      if (plain) {
+        const seed = JSON.parse(plain) as PlanSeed;
+        const committed = await commitFinance(state => {
+          if (state.planCode !== s.planCode || (seed.rev ?? 1) <= (state.planRev || (state.plan ? 1 : 0))) return false;
+          state.updateFromSeed(seed, s.planCode);
+          return true;
+        });
+        if (!committed?.value) return 'none';
+        toast('План обновлён до новой редакции');
+        return 'updated';
+      }
     }
     useUi.getState().set({ unlock: true });
     return 'unlock';
@@ -361,7 +394,13 @@ export function UnlockSheet() {
       const sealed = (await (await fetch('./seed.enc.json', { cache: 'no-cache' })).json()) as Sealed;
       const plain = await openSealed(sealed, code);
       if (!plain) { setError('Код не подходит'); return; }
-      useStore.getState().updateFromSeed(JSON.parse(plain) as PlanSeed, code);
+      const seed = JSON.parse(plain) as PlanSeed;
+      const committed = await commitFinance(state => {
+        if ((seed.rev ?? 1) <= (state.planRev || (state.plan ? 1 : 0))) return false;
+        state.updateFromSeed(seed, code);
+        return true;
+      });
+      if (!committed?.value) { if (committed) set({ unlock: false }); return; }
       toast('План обновлён. Ваши траты и отметки на месте');
       set({ unlock: false });
     } catch { setError('Нет связи. Попробуйте позже.'); } finally { setBusy(false); }
